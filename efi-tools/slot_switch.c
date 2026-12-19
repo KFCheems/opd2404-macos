@@ -515,21 +515,25 @@ EFI_STATUS efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable) {
             print_str(L"SlotSwitch: PMIC SDAM bootloader reason set! Rebooting to Fastboot...\r\n");
         } else {
             print_str(L"SlotSwitch: PMIC SDAM write failed, trying misc fallback...\r\n");
+            write_misc_bootonce_bootloader();
         }
-        write_misc_bootonce_bootloader();
         bs->Stall(300000);
         psci_system_reset();
         rt->ResetSystem(EfiResetCold, EFI_SUCCESS, 0, NULL);
         return EFI_SUCCESS;
     }
 
-    if (do_switch_slot_a()) {
-        print_str(L"SlotSwitch: Slot A (Android) activated! Rebooting...\r\n");
-        bs->Stall(500000);
-        psci_system_reset();
-        rt->ResetSystem(EfiResetCold, EFI_SUCCESS, 0, NULL);
-        return EFI_SUCCESS;
+    /* Safety: direct LUN 4 GPT Attributes flipping without Qualcomm INACTIVE_SLOT_GUID
+     * swapping breaks TypeGUID parity across LUN 0/4. Route safely to Fastboot instead. */
+    (void)do_switch_slot_a;
+    print_str(L"SlotSwitch: Direct slot-a switch disabled for GPT safety. Rebooting to Fastboot...\r\n");
+    if (set_sdam_bootloader() != 0) {
+        write_misc_bootonce_bootloader();
     }
+    bs->Stall(500000);
+    psci_system_reset();
+    rt->ResetSystem(EfiResetCold, EFI_SUCCESS, 0, NULL);
+    return EFI_SUCCESS;
 
     print_str(L"SlotSwitch: LUN 4 (boot_a/boot_b) not visible in UEFI. Returning to menu in 5s...\r\n");
     bs->Stall(5000000);
