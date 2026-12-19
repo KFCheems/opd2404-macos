@@ -1,0 +1,47 @@
+diff --git a/drivers/PadNativeMetal/cpp/air-to-nir/src/air_to_nir_cabi.cpp b/drivers/PadNativeMetal/cpp/air-to-nir/src/air_to_nir_cabi.cpp
+index 628973b..7e2dd71 100644
+--- a/drivers/PadNativeMetal/cpp/air-to-nir/src/air_to_nir_cabi.cpp
++++ b/drivers/PadNativeMetal/cpp/air-to-nir/src/air_to_nir_cabi.cpp
+@@ -77,13 +77,13 @@ constexpr const char *kRevisionV34NoAliasRtNoPre =
+     "air-to-nir-v34-a750r3-up67-noaliasrt-nopreimm+mesa-85fda3b36405bcaea8bffc64aa4f2651dc90770d";
+ 
+ constexpr const char *kRevisionAliasRtPre =
+-    "air-to-nir-v38-a750r3-up67-aliasrt-preimm-ldga-ldgk-ubo19-earlypre+mesa-85fda3b36405bcaea8bffc64aa4f2651dc90770d";
++    "air-to-nir-v39-a750r3-up67-aliasrt-preimm-ldga-ldgk-ubo19-earlypre-cl256+mesa-85fda3b36405bcaea8bffc64aa4f2651dc90770d";
+ constexpr const char *kRevisionNoAliasRtPre =
+-    "air-to-nir-v38-a750r3-up67-noaliasrt-preimm-ldga-ldgk-ubo19-earlypre+mesa-85fda3b36405bcaea8bffc64aa4f2651dc90770d";
++    "air-to-nir-v39-a750r3-up67-noaliasrt-preimm-ldga-ldgk-ubo19-earlypre-cl256+mesa-85fda3b36405bcaea8bffc64aa4f2651dc90770d";
+ constexpr const char *kRevisionAliasRtNoPre =
+-    "air-to-nir-v38-a750r3-up67-aliasrt-nopreimm-ldga-ldgk-ubo19-earlypre+mesa-85fda3b36405bcaea8bffc64aa4f2651dc90770d";
++    "air-to-nir-v39-a750r3-up67-aliasrt-nopreimm-ldga-ldgk-ubo19-earlypre-cl256+mesa-85fda3b36405bcaea8bffc64aa4f2651dc90770d";
+ constexpr const char *kRevisionNoAliasRtNoPre =
+-    "air-to-nir-v38-a750r3-up67-noaliasrt-nopreimm-ldga-ldgk-ubo19-earlypre+mesa-85fda3b36405bcaea8bffc64aa4f2651dc90770d";
++    "air-to-nir-v39-a750r3-up67-noaliasrt-nopreimm-ldga-ldgk-ubo19-earlypre-cl256+mesa-85fda3b36405bcaea8bffc64aa4f2651dc90770d";
+ 
+ char *dup_string(const std::string &s, size_t *out_len = nullptr) {
+     if (s.empty()) {
+@@ -361,6 +361,24 @@ NmAirStatus nm_air_compiler_create(uint32_t chip_id, NmAirCompiler **out_compile
+         return NM_AIR_ERR_IR3_COMPILE_FAILED;
+     }
+     if (ctx->ir3->gen >= 7) {
++        // Metal compiles VS and FS MTLFunctions independently before linking them in a render
++        // pipeline, whereas Adreno 740/750 shares a 512-vec4 combined VS+FS constant file
++        // (max_const_pipeline = 512). Cap per-stage VS/FS constlen budgets to 256 vec4s each
++        // (4-vec4 aligned: 256 + 256 = 512) so no valid VS+FS pair (e.g. QuartzCore
++        // fixed_vert_lph_gen + fixed_frag_lph_cpf) can exceed the 512-vec4 combined budget,
++        // while leaving max_const_compute = 512 untouched.
++        auto cap_gfx_constlen = [](struct ir3_compiler *c) {
++            if (!c) return;
++            if (c->max_const_geom > 256u) c->max_const_geom = 256u;
++            if (c->max_const_frag > 256u) c->max_const_frag = 256u;
++        };
++        cap_gfx_constlen(ctx->ir3);
++        cap_gfx_constlen(ctx->ir3_safe);
++        cap_gfx_constlen(ctx->ir3_gfx);
++        cap_gfx_constlen(ctx->ir3_gfx_safe);
++        cap_gfx_constlen(ctx->ir3_nosalu);
++        cap_gfx_constlen(ctx->ir3_nosalu_safe);
++
+         // Adreno 750 (0x43051401) selective hardware hazard workaround:
+         // Mesa's native Gen7 delay_slots (non_alu=5, cat3_src2_read=1) only corrupts
+         // mismatched-size full->half forwarding into mad.f16 src2 after relative GPR loads

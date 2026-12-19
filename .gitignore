@@ -1,0 +1,18 @@
+# Large binaries, Apple images, extracted ODM firmware, and build outputs
+*.img
+*.bin
+*.fat
+*.ipsw
+*.dmg
+*.adt
+*.adt.*
+*.macho
+*.bundle
+*.efi
+*.obj
+*.o
+*.bak
+*.log
+out/
+build/
+.DS_Store
