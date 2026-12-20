@@ -101,8 +101,9 @@ chmod +x efi-tools/build.sh
 无需切回安卓/Linux 挂载 `sda15`，可直接在 Linux 主机用 `mtools` 修改本地 1 GiB FAT32 镜像并转为 Android sparse 镜像直刷：
 
 ```bash
-# 示例：替换 unixnu.toml / addon / trustcache / adt 后转 sparse 镜像
-mcopy -o -i unixnu-boot.fat unixnu.toml ::/EFI/UniXNU/unixnu.toml
+# 注意：必须使用仓库标准 write_ufs_fat（4096 字节扇区 -S 4096 + 尾部 1 MiB PADBTINI），
+# 且 TrustCache 工程模块应按 stage_pad_dualmode.py 合并压缩为 4 个模块（3 个 IPSW 基础模块 + 1 个排序工程模块），
+# 避免 512B 扇区或过多模块导致 WindowServer Metal 初始化异常。
 img2simg unixnu-boot.fat unixnu-boot.simg
 
 # 在 UniXNU 菜单选 Reboot to Fastboot 后 7 秒刷入并重启
@@ -129,6 +130,13 @@ fastboot reboot
 - **触控板链路**：磁吸有线模式下 `PadPogoTrackpadHid`（`0x05ac:0x0002`）正常匹配原生 `AppleMultitouchTrackpadHIDEventDriver` → `AppleMultitouchDevice` → `WindowServer`（`CaihongMTLeashed = Yes`），支持通过 `hw.opd2404_pogo_pad_inject` 做内核级包注入验证。
 - **简体中文化**：通过 SSH 对控制台用户与全局偏好写入 `AppleLanguages = ("zh-Hans-CN", "en-US")`、`AppleLocale = zh_CN`，并执行 `languagesetup -langspec zh-Hans` 后重启桌面 UI 进程生效。
 
+
+### 10. 音频 HAL（`OPD2404Audio.driver`）、双模键盘守护进程（`unixnu-coverd`）与浏览器 Metal/硬解实测
+
+- **CoreAudio HAL 音频驱动**：在 `scripts/build_pad_audio_hal.py` 中补充 `-Wno-fuse-ld-path` 修复高版本 clang `-Werror` 编译报错，交叉编译并签名 `arm64e` 版 `OPD2404Audio.driver`（52,400 B），写入 `kernel.macho.gpuaddon` 并合并 CDHash 至 `kernel.macho.trustcache`。重启后 `coreaudiod` 自动加载，系统识别内置 `Speaker`（`UniXNU`、48 kHz、2ch 输出/输入），`afplay` 扬声器外放实测正常。
+- **双模磁吸/蓝牙守护进程（`unixnu-coverd`）**：同步编译并部署 `bin/unixnu-coverd`（143,840 B）与 `Library/LaunchDaemons/org.unixnu.coverd.plist`，实机 `org.unixnu.coverd` 常驻运行（`coverd_bt: state=5`），正常发现官方 `OnePlus Pad Pro Keyboard`，支持有线 Pogo ↔ 无线 BLE 自动切换。
+- **前后双摄 UVC 识别**：`system_profiler SPCameraDataType` 已同时识别 `OnePlus Pad Pro Front Camera`（`VendorID_8921 ProductID_10096`）与 `OnePlus Pad Pro Rear Camera`（`ProductID_10097`）。
+- **Safari 沙盒限制与视频硬件加速建议**：当前内核开启 `gpu-bundle-system=1` 会触发 IOGPU 校验失败并回退槽位，需保持关闭；而 Safari 的 `com.apple.WebKit.GPU` / `WebContent` 沙盒会拦截 `/Library/GPUBundles/NativeAdrenoMetal.bundle` 映射，导致网页视频与动画回退 CPU 软渲染。改用 **Google Chrome / Edge** 或 **IINA** 可绕过 WebKit 沙盒直接启用 Adreno 750 Metal 渲染与 Iris33 VideoToolbox 硬解。
 ---
 
 ## UFS 存储分区布局（LUN 0 / `sda`）
@@ -153,13 +161,13 @@ fastboot reboot
 | Wi-Fi 6 (WCN7850 `ath12k`) | **已生效** | 真机 BDF（`board.bin` 88,872 B）+ `unixnu-absentd`，5 GHz 802.11ax **1200.9 Mbps** |
 | 蓝牙 (WCN7850 UART HCI) | **已生效** | `stage=6 err=0`，1152 段 patch（`43fb`），`transport-encoding=3`，原生开关与配对正常 |
 | NT36532 屏幕触控 | **已生效** | 注入原厂固件（`fw=1e`、`stage=3`、`hid=3`）+ `opd2404-touch-transport=1` |
-| Pogo 键盘 + 触控板 | **已生效** | `pogo: stage=4 fw=205 attach=1`，原生 `AppleMultitouchDevice` 多点触控板已生效 |
+| Pogo 键盘 + 触控板 + `unixnu-coverd` | **已生效** | 有线 Pogo 多点触控板 + `org.unixnu.coverd`（`coverd_bt: state=5`）双模无线 BLE 守护进程均在线 |
 | 原生背光与屏幕刷新率 | **已生效** | `backlight-svc: stage=4 rc=0`，面板 144 Hz / DPU 120 Hz 双层合成正常 |
 | 电池 / 充电 / SMC / 温控 / 霍尔 / 马达 | **已生效** | PMIC 快充（`online=1 fastchg=1`）、SMC、温控、霍尔盖板休眠、PM8550B 线性马达均在线 |
 | UFS 4.0 / USB 3 | **已生效** | UFS `G5/5 L2/2 zerocopy=1`，USB `stage=12 ss=1` |
 | UEFI 物理键逃生舱 & 双系统 | **已生效** | 音量上/下 + 电源键秒进 Fastboot，Slot A Android 16 ↔ Slot B macOS 27.3 双向无损切换 |
-| 音频 (ADSP AudioReach) | **底层已通** | `glink=3 channel=1 ready=1 dsp_status=1 err=0`，待实测 6 扬声器外放与麦克风 |
-| 前后双摄 + 对焦 + 闪光灯 | **底层已通** | `stage=13 err=0`，前摄 `sc820cs`、后摄 `sc1320cs`、对焦 `gt9772`、闪光灯均已识别，待上层相机实测 |
+| 音频 (ADSP AudioReach) | **已生效** | `OPD2404Audio.driver` + `coreaudiod` 加载内置 `Speaker`（48 kHz，2ch Out/In），`afplay` 扬声器外放已实测通过 |
+| 前后双摄 (UVC) + 对焦 + 闪光灯 | **已识别** | `SPCameraDataType` 已识别前后双路 UVC 摄像头（`8921:10096` / `8921:10097`） |
 | 磁吸手写笔 (CPS8601) | **底层已通** | `stage=4 present=1 id=0x8601 fw=0x0118`，待实测吸附充电与书写 |
 | USB-C DP 副屏输出 | **待验证** | 当前 `dp: stage=1 ctrl=0 hw=0`，待插外接显示器实测 |
 | 硬件 SEP / FileVault / 部分 ADSP 传感器 | **暂不支持** | 高通无苹果硬件 SEP，当前使用软件 `acm_fastsim=1` |
