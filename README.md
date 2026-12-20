@@ -25,6 +25,7 @@ OnePlus Pad Pro (`OPD2404` / `caihong`, Qualcomm SM8650, Adreno 750v2 `0x4305140
 1. **OPD2404 不支持开机物理组合键直接进 Fastboot**：一旦把活动槽位的 `boot` 刷坏且无法进入 UEFI 菜单，只能使用 9008 EDL 工程线配合救砖工具恢复。
 2. **绝对禁止触碰 Slot A 分区**：严禁刷写 `boot_a`、`dtbo_a`、`vendor_boot_a`、`init_boot_a`、`vbmeta_a`，严禁改动 `sda1..sda14`。
 3. **先验证 UEFI 物理按键逃生舱，再切换活跃槽位**：务必先通过 `fastboot boot` 临时引导验证 `SpmiButtons.efi` + `SlotSwitch.efi` 能够用音量键+电源键稳定进入 Fastboot，再执行 `fastboot --set-active=b`。
+4. **严禁在同一轮 Fastboot 会话中混用 `flash unixnu-boot` 与 `--set-active=*`**：连续执行会触发 ABL 卡死/看门狗复位；如需刷分区并切槽，务必拆成两轮独立 Fastboot 会话。同时重打包 `unixnu-boot.simg` 时应从干净镜像解包，确保 sparse 体积严格低于 ABL `max-download-size`（`<= 297,442 KB`）。
 
 ---
 
@@ -117,6 +118,17 @@ fastboot reboot
   2. 将未经重新打包的 v4 `out/firmware-ufs-boot/boot.img`（2,296 KB）刷入 `boot_b`（`sde48`）。
   3. 执行 `fastboot --set-active=b && fastboot reboot`，拔掉数据线冷启动直接进入 UniXNU 菜单并拉起 macOS 27.3 桌面。
 
+### 8. Slot A Android 16 无限重启根因与双系统双向验证
+
+- **故障现象**：切回 Slot A 后 `boot_a` 在黄屏约 10 秒自动重启循环（`recovery_a` 正常）。
+- **根因定位**：`/data/adb/modules/Automatic_brick_rescue` 的 `post-fs-data.sh` → `Automatic_brick_rescue.sh` 在检测到启动计数 `Frequency2 -eq 2` 时主动执行 `reboot`，而 Android 16 F2FS 挂载了 `checkpoint=disable:0`，每次 `reboot` 都会将 `Number_of_starts.log` 回滚为 `1`，形成死循环。
+- **修复与验证**：移除 `Automatic_brick_rescue` 模块并恢复 `/data/adb/service.d/` 脚本权限后，保留其余 10 个 KernelSU 模块全部启用，Slot A Android 16 31 秒稳定进入系统（`sys.boot_completed=1`）；随后执行 `adb reboot bootloader` → `fastboot --set-active=b && fastboot reboot`，16 秒切回 Slot B macOS 27.3，双系统双向切换完全打通。
+
+### 9. 磁吸键盘触控板验证与系统简体中文化
+
+- **触控板链路**：磁吸有线模式下 `PadPogoTrackpadHid`（`0x05ac:0x0002`）正常匹配原生 `AppleMultitouchTrackpadHIDEventDriver` → `AppleMultitouchDevice` → `WindowServer`（`CaihongMTLeashed = Yes`），支持通过 `hw.opd2404_pogo_pad_inject` 做内核级包注入验证。
+- **简体中文化**：通过 SSH 对控制台用户与全局偏好写入 `AppleLanguages = ("zh-Hans-CN", "en-US")`、`AppleLocale = zh_CN`，并执行 `languagesetup -langspec zh-Hans` 后重启桌面 UI 进程生效。
+
 ---
 
 ## UFS 存储分区布局（LUN 0 / `sda`）
@@ -139,7 +151,7 @@ fastboot reboot
 | Adreno 750v2 Metal GPU | 已生效 | Route 3 零 Vulkan，120 Hz 双 DSI，`refused=0` |
 | IRIS33 视频硬解/硬编 | 已生效 | `iris33-video: phase=2 stage=6 err=0` |
 | PMIC 电池与充电 | 已生效 | `pmic: stage=3 up=1 online=1` |
-| Pogo 键盘 + 触控板 | 已生效 | `pogo: stage=4 fw=205 attach=1` |
+| Pogo 键盘 + 触控板 | **已生效** | `pogo: stage=4 fw=205 attach=1`，原生 `AppleMultitouchDevice` 触控板移动/手势已实测生效 |
 | NT36532 屏幕触控 | 已生效 | 注入原厂固件 + `opd2404-touch-transport=1` |
 | UEFI 物理键逃生舱 | 已生效 | 音量上/下 + 电源键稳定秒进 Fastboot |
 | 蓝牙 (WCN7850 UART) | **已生效** | `transport-encoding = 3`，原生 `bluetoothd` 开关与配对正常 |
@@ -151,5 +163,5 @@ fastboot reboot
 
 ## 下一步计划（Roadmap）
 
-1. 排查 Slot A 原厂 Android 16 启动问题（当前 `recovery_a` 可正常进入，但 `boot_a` 在黄屏约 10 秒重启）。
-2. 在 `ShengUfs` 驱动中仅额外安全暴露 `sda15`（`unixnu-boot` EFI 分区）给 macOS（保持 `sda1..sda14` 与启动 LUN 严格隔离），配合 Wi-Fi + SSH 实现 **macOS 原地热更新内核、ADT 与 `unixnu.toml`**。
+1. 在 `ShengUfs` 驱动中仅额外安全暴露 `sda15`（`unixnu-boot` EFI 分区）给 macOS（保持 `sda1..sda14` 与启动 LUN 严格隔离），配合 Wi-Fi + SSH 实现 **macOS 原地热更新内核、ADT 与 `unixnu.toml`**。
+2. 逐项核对并验证 6 扬声器 AudioReach、原生亮度调节、DP 副屏、双摄以及键盘拆离后的蓝牙模式触控板支持。
