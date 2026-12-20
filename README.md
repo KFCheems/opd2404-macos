@@ -142,26 +142,31 @@ fastboot reboot
 
 ---
 
-## 当前硬件适配状态矩阵
+## 当前硬件与固件适配状态矩阵
 
-| 模块 | 当前状态 | 说明 / 实测结果 |
+| 模块 / 固件 | 当前状态 | 实测遥测与说明 |
 | :--- | :--- | :--- |
-| CPU (6P+2E) & 调频 | 已生效 | 8 核 + 4 域 EPSS + L3 DVFS |
-| 内存 (14.33 GiB) | 已生效 | 原生 16 KiB 页 |
-| Adreno 750v2 Metal GPU | 已生效 | Route 3 零 Vulkan，120 Hz 双 DSI，`refused=0` |
-| IRIS33 视频硬解/硬编 | 已生效 | `iris33-video: phase=2 stage=6 err=0` |
-| PMIC 电池与充电 | 已生效 | `pmic: stage=3 up=1 online=1` |
-| Pogo 键盘 + 触控板 | **已生效** | `pogo: stage=4 fw=205 attach=1`，原生 `AppleMultitouchDevice` 触控板移动/手势已实测生效 |
-| NT36532 屏幕触控 | 已生效 | 注入原厂固件 + `opd2404-touch-transport=1` |
-| UEFI 物理键逃生舱 | 已生效 | 音量上/下 + 电源键稳定秒进 Fastboot |
-| 蓝牙 (WCN7850 UART) | **已生效** | `transport-encoding = 3`，原生 `bluetoothd` 开关与配对正常 |
-| Wi-Fi 6 (WCN7850 `ath12k`) | **已生效** | 真机 BDF + `unixnu-absentd`，5 GHz 802.11ax **1200.9 Mbps**，原生扫描/开关正常，SSH 免密可用 |
-| 6 扬声器 AudioReach / 原生亮度 / DP 副屏 / 双摄 | 仓库已适配 | 待逐项核对启用 |
-| 硬件 SEP / FileVault / 部分 ADSP 传感器 | 暂不支持 | 当前使用软件 `acm_fastsim=1` |
+| CPU (6P+2E) & 调频 | **已生效** | 8 核 + 4 域 EPSS + L3 DVFS（`cpufreq: mode=4 stage=3`） |
+| 内存 (14.33 GiB) | **已生效** | 原生 16 KiB 页 |
+| Adreno 750v2 Metal GPU / GMU / ZAP | **已生效** | Route 3 零 Vulkan + `cl256` 补丁，120 Hz 双 DSI，`refused=0` |
+| IRIS33 视频硬解/硬编 | **已生效** | `video-firmware.3.4` 加载成功，`phase=2 stage=6 err=0`，`vtpv` 就绪 |
+| Wi-Fi 6 (WCN7850 `ath12k`) | **已生效** | 真机 BDF（`board.bin` 88,872 B）+ `unixnu-absentd`，5 GHz 802.11ax **1200.9 Mbps** |
+| 蓝牙 (WCN7850 UART HCI) | **已生效** | `stage=6 err=0`，1152 段 patch（`43fb`），`transport-encoding=3`，原生开关与配对正常 |
+| NT36532 屏幕触控 | **已生效** | 注入原厂固件（`fw=1e`、`stage=3`、`hid=3`）+ `opd2404-touch-transport=1` |
+| Pogo 键盘 + 触控板 | **已生效** | `pogo: stage=4 fw=205 attach=1`，原生 `AppleMultitouchDevice` 多点触控板已生效 |
+| 原生背光与屏幕刷新率 | **已生效** | `backlight-svc: stage=4 rc=0`，面板 144 Hz / DPU 120 Hz 双层合成正常 |
+| 电池 / 充电 / SMC / 温控 / 霍尔 / 马达 | **已生效** | PMIC 快充（`online=1 fastchg=1`）、SMC、温控、霍尔盖板休眠、PM8550B 线性马达均在线 |
+| UFS 4.0 / USB 3 | **已生效** | UFS `G5/5 L2/2 zerocopy=1`，USB `stage=12 ss=1` |
+| UEFI 物理键逃生舱 & 双系统 | **已生效** | 音量上/下 + 电源键秒进 Fastboot，Slot A Android 16 ↔ Slot B macOS 27.3 双向无损切换 |
+| 音频 (ADSP AudioReach) | **底层已通** | `glink=3 channel=1 ready=1 dsp_status=1 err=0`，待实测 6 扬声器外放与麦克风 |
+| 前后双摄 + 对焦 + 闪光灯 | **底层已通** | `stage=13 err=0`，前摄 `sc820cs`、后摄 `sc1320cs`、对焦 `gt9772`、闪光灯均已识别，待上层相机实测 |
+| 磁吸手写笔 (CPS8601) | **底层已通** | `stage=4 present=1 id=0x8601 fw=0x0118`，待实测吸附充电与书写 |
+| USB-C DP 副屏输出 | **待验证** | 当前 `dp: stage=1 ctrl=0 hw=0`，待插外接显示器实测 |
+| 硬件 SEP / FileVault / 部分 ADSP 传感器 | **暂不支持** | 高通无苹果硬件 SEP，当前使用软件 `acm_fastsim=1` |
 
 ---
 
 ## 下一步计划（Roadmap）
 
 1. 在 `ShengUfs` 驱动中仅额外安全暴露 `sda15`（`unixnu-boot` EFI 分区）给 macOS（保持 `sda1..sda14` 与启动 LUN 严格隔离），配合 Wi-Fi + SSH 实现 **macOS 原地热更新内核、ADT 与 `unixnu.toml`**。
-2. 逐项核对并验证 6 扬声器 AudioReach、原生亮度调节、DP 副屏、双摄以及键盘拆离后的蓝牙模式触控板支持。
+2. 完成剩余外设上层实机验收：6 扬声器 AudioReach 外放与麦克风、前后双摄调用、USB-C DP 副屏输出、磁吸手写笔，以及键盘拆离后的蓝牙分离模式触控板支持。
