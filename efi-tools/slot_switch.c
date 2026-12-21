@@ -246,6 +246,48 @@ static int is_empty_guid(const uint8_t g[16]) {
     return 1;
 }
 
+/* Verified OPD2404 (SM8650) Qualcomm INACTIVE_SLOT_GUID: 77036cd4-03d5-42bb-8ed1-37e5a88baa34 */
+static const uint8_t kInactiveSlotGuid[16] = {
+    0xd4, 0x6c, 0x03, 0x77, 0xd5, 0x03, 0xbb, 0x42,
+    0x8e, 0xd1, 0x37, 0xe5, 0xa8, 0x8b, 0xaa, 0x34
+};
+/* Verified OPD2404 LUN 0 vbmeta_system/vbmeta_vendor inactive GUID: fe3ab853-5b66-4d4a-bf85-8d90af1c2c4a */
+static const uint8_t kInactiveVbmetaGuid[16] = {
+    0x53, 0xb8, 0x3a, 0xfe, 0x66, 0x5b, 0x4a, 0x4d,
+    0xbf, 0x85, 0x8d, 0x90, 0xaf, 0x1c, 0x2c, 0x4a
+};
+
+static int guid_eq(const uint8_t a[16], const uint8_t b[16]) {
+    for (int i = 0; i < 16; ++i) if (a[i] != b[i]) return 0;
+    return 1;
+}
+
+static void swap_guid(uint8_t a[16], uint8_t b[16]) {
+    for (int i = 0; i < 16; ++i) {
+        uint8_t t = a[i];
+        a[i] = b[i];
+        b[i] = t;
+    }
+}
+
+static int wstr_prefix_eq(const CHAR16 *a, const CHAR16 *b, size_t n) {
+    for (size_t i = 0; i < n; ++i) {
+        if (a[i] != b[i]) return 0;
+    }
+    return 1;
+}
+
+/*
+ * Qualcomm SM8650 ABL-parity Slot B -> Slot A switcher:
+ * 1) Pass 1 (read-only preflight): confirm boot_a + boot_b exist on a physical UFS LUN.
+ * 2) Pass 2 (all physical UFS LUNs with valid GPT):
+ *    - For every matching (<base>_a, <base>_b) pair on the same LUN:
+ *      * If <base>_a has INACTIVE_SLOT_GUID and <base>_b has active TypeGUID, swap them.
+ *      * On boot_a/boot_b or any pair carrying GPT slot bits [48..55], set Slot A active
+ *        (prio=3, active=1, tries=7, successful=1) and Slot B inactive (prio=2, active=0,
+ *        preserving tries/successful so Slot B stays bootable).
+ *    - Recompute & flush both primary and backup GPT CRCs.
+ */
 static int do_switch_slot_a(void) {
     EFI_BOOT_SERVICES *bs = gST->BootServices;
     UINTN count = 0;
@@ -255,16 +297,60 @@ static int do_switch_slot_a(void) {
         return 0;
     }
 
-    int switched = 0;
-    for (UINTN idx = 0; idx < count && !switched; ++idx) {
+    int preflight_ok = 0;
+    for (UINTN idx = 0; idx < count && !preflight_ok; ++idx) {
         EFI_BLOCK_IO_PROTOCOL *bio = NULL;
         if (EFI_ERROR(bs->HandleProtocol(handles[idx], &gEfiBlockIoProtocolGuid, (void **)&bio)) || !bio || !bio->Media)
             continue;
         if (!bio->Media->MediaPresent || bio->Media->LogicalPartition || bio->Media->ReadOnly)
             continue;
         uint32_t bsz = bio->Media->BlockSize;
-        if (bsz != 512 && bsz != 4096)
+        if (bsz != 512 && bsz != 4096) continue;
+
+        void *hdr_buf = NULL;
+        if (EFI_ERROR(bs->AllocatePool(2, bsz, &hdr_buf))) continue;
+        if (!EFI_ERROR(bio->ReadBlocks(bio, bio->Media->MediaId, 1, bsz, hdr_buf))) {
+            GPT_HEADER *hdr = (GPT_HEADER *)hdr_buf;
+            if (hdr->Signature == 0x5452415020494645ULL && hdr->SizeOfPartitionEntry == 128 &&
+                hdr->NumberOfPartitionEntries > 0 && hdr->NumberOfPartitionEntries <= 256) {
+                uint32_t arr_bytes = hdr->NumberOfPartitionEntries * hdr->SizeOfPartitionEntry;
+                uint32_t arr_alloc = (arr_bytes + bsz - 1) & ~(bsz - 1);
+                void *arr_buf = NULL;
+                if (!EFI_ERROR(bs->AllocatePool(2, arr_alloc, &arr_buf))) {
+                    if (!EFI_ERROR(bio->ReadBlocks(bio, bio->Media->MediaId, hdr->PartitionEntryLBA, arr_alloc, arr_buf))) {
+                        int fa = 0, fb = 0;
+                        GPT_ENTRY *ents = (GPT_ENTRY *)arr_buf;
+                        for (uint32_t i = 0; i < hdr->NumberOfPartitionEntries; ++i) {
+                            if (is_empty_guid(ents[i].TypeGUID)) continue;
+                            if (wstr_eq(ents[i].PartitionName, L"boot_a", 36)) fa = 1;
+                            if (wstr_eq(ents[i].PartitionName, L"boot_b", 36)) fb = 1;
+                        }
+                        if (fa && fb) preflight_ok = 1;
+                    }
+                    bs->FreePool(arr_buf);
+                }
+            }
+        }
+        bs->FreePool(hdr_buf);
+    }
+
+    if (!preflight_ok) {
+        bs->FreePool(handles);
+        print_str(L"SlotSwitch: boot_a/boot_b not found in UEFI BlockIO\r\n");
+        return 0;
+    }
+
+    int luns_updated = 0;
+    int write_err = 0;
+
+    for (UINTN idx = 0; idx < count; ++idx) {
+        EFI_BLOCK_IO_PROTOCOL *bio = NULL;
+        if (EFI_ERROR(bs->HandleProtocol(handles[idx], &gEfiBlockIoProtocolGuid, (void **)&bio)) || !bio || !bio->Media)
             continue;
+        if (!bio->Media->MediaPresent || bio->Media->LogicalPartition || bio->Media->ReadOnly)
+            continue;
+        uint32_t bsz = bio->Media->BlockSize;
+        if (bsz != 512 && bsz != 4096) continue;
 
         void *hdr_buf = NULL;
         if (EFI_ERROR(bs->AllocatePool(2, bsz, &hdr_buf))) continue;
@@ -291,33 +377,61 @@ static int do_switch_slot_a(void) {
             continue;
         }
 
-        int found_boot_a = 0, found_boot_b = 0;
+        int dirty = 0;
         GPT_ENTRY *ents = (GPT_ENTRY *)arr_buf;
         for (uint32_t i = 0; i < hdr->NumberOfPartitionEntries; ++i) {
             if (is_empty_guid(ents[i].TypeGUID)) continue;
-            if (wstr_eq(ents[i].PartitionName, L"boot_a", 36)) found_boot_a = 1;
-            if (wstr_eq(ents[i].PartitionName, L"boot_b", 36)) found_boot_b = 1;
-        }
-        if (found_boot_a && found_boot_b) {
-            print_str(L"SlotSwitch: Found LUN 4 GPT (boot_a + boot_b). Updating to Slot A...\r\n");
-            for (uint32_t i = 0; i < hdr->NumberOfPartitionEntries; ++i) {
-                if (is_empty_guid(ents[i].TypeGUID)) continue;
-                size_t nlen = wstr_len(ents[i].PartitionName, 36);
-                if (nlen >= 2 && ents[i].PartitionName[nlen - 2] == L'_') {
-                    CHAR16 suf = ents[i].PartitionName[nlen - 1];
-                    if (suf == L'a') {
-                        uint64_t a = ents[i].Attributes;
-                        a &= ~(0xFFULL << 48);
-                        a |= (0x7FULL << 48); // prio=3, active=1, tries=7, successful=1
-                        ents[i].Attributes = a;
-                    } else if (suf == L'b') {
-                        uint64_t a = ents[i].Attributes;
-                        a &= ~(0x07ULL << 48); // clear prio + active
-                        a |= (0x02ULL << 48);  // prio=2, active=0
-                        ents[i].Attributes = a;
-                    }
+            size_t len_a = wstr_len(ents[i].PartitionName, 36);
+            if (len_a < 3 || ents[i].PartitionName[len_a - 2] != L'_' || ents[i].PartitionName[len_a - 1] != L'a')
+                continue;
+
+            /* Locate matching <base>_b partner on the same LUN */
+            for (uint32_t j = 0; j < hdr->NumberOfPartitionEntries; ++j) {
+                if (j == i || is_empty_guid(ents[j].TypeGUID)) continue;
+                size_t len_b = wstr_len(ents[j].PartitionName, 36);
+                if (len_b != len_a || ents[j].PartitionName[len_b - 2] != L'_' || ents[j].PartitionName[len_b - 1] != L'b')
+                    continue;
+                if (!wstr_prefix_eq(ents[i].PartitionName, ents[j].PartitionName, len_a - 2))
+                    continue;
+
+                /* Swap TypeGUID if Slot A currently holds an inactive-slot TypeGUID */
+                int a_inactive = guid_eq(ents[i].TypeGUID, kInactiveSlotGuid) || guid_eq(ents[i].TypeGUID, kInactiveVbmetaGuid);
+                int b_inactive = guid_eq(ents[j].TypeGUID, kInactiveSlotGuid) || guid_eq(ents[j].TypeGUID, kInactiveVbmetaGuid);
+                if (a_inactive && !b_inactive) {
+                    swap_guid(ents[i].TypeGUID, ents[j].TypeGUID);
+                    dirty = 1;
                 }
+
+                /* Match verified SM8650 GPT slot attributes across LUN 0, LUN 3, and LUN 4 */
+                int is_vbmeta_sys = wstr_eq(ents[i].PartitionName, L"vbmeta_system_a", 36);
+                int is_vbmeta_vnd = wstr_eq(ents[i].PartitionName, L"vbmeta_vendor_a", 36);
+                int is_boot = wstr_eq(ents[i].PartitionName, L"boot_a", 36);
+                uint64_t hi_a = (ents[i].Attributes >> 48) & 0xFFFFULL;
+                uint64_t hi_b = (ents[j].Attributes >> 48) & 0xFFFFULL;
+                uint64_t new_a = ents[i].Attributes;
+                uint64_t new_b = ents[j].Attributes;
+                if (is_vbmeta_sys) {
+                    new_a = (ents[i].Attributes & ~(0xFFFFULL << 48)) | (0x100FULL << 48);
+                    new_b = (ents[j].Attributes & ~(0xFFFFULL << 48)) | (0x0040ULL << 48);
+                } else if (is_vbmeta_vnd) {
+                    new_a = (ents[i].Attributes & ~(0xFFFFULL << 48)) | (0x1004ULL << 48);
+                    new_b = (ents[j].Attributes & ~(0xFFFFULL << 48)) | (0x0000ULL << 48);
+                } else if (is_boot || hi_a != 0 || hi_b != 0) {
+                    /* Active Slot A: 0x107f (bit 60 = 0x10, bit 50 = ACTIVE, prio=3, tries=7, successful=1) */
+                    /* Inactive Slot B: 0x0002 (byte 7 = 0x00, bit 50 = 0, prio=2) */
+                    new_a = (ents[i].Attributes & ~(0xFFFFULL << 48)) | (0x107FULL << 48);
+                    new_b = (ents[j].Attributes & ~(0xFFFFULL << 48)) | (0x0002ULL << 48);
+                }
+                if (new_a != ents[i].Attributes || new_b != ents[j].Attributes) {
+                    ents[i].Attributes = new_a;
+                    ents[j].Attributes = new_b;
+                    dirty = 1;
+                }
+                break;
             }
+        }
+
+        if (dirty) {
             uint32_t arr_crc = calc_crc32((const uint8_t *)arr_buf, arr_bytes);
             hdr->PartitionEntryArrayCRC32 = arr_crc;
             hdr->HeaderCRC32 = 0;
@@ -326,7 +440,6 @@ static int do_switch_slot_a(void) {
             EFI_STATUS st1 = bio->WriteBlocks(bio, bio->Media->MediaId, hdr->PartitionEntryLBA, arr_alloc, arr_buf);
             EFI_STATUS st2 = bio->WriteBlocks(bio, bio->Media->MediaId, hdr->MyLBA, bsz, hdr_buf);
 
-            // Also update backup GPT header & entry array
             void *bak_buf = NULL;
             if (!EFI_ERROR(bs->AllocatePool(2, bsz, &bak_buf))) {
                 if (!EFI_ERROR(bio->ReadBlocks(bio, bio->Media->MediaId, hdr->AlternateLBA, bsz, bak_buf))) {
@@ -343,16 +456,19 @@ static int do_switch_slot_a(void) {
             }
             if (bio->FlushBlocks) bio->FlushBlocks(bio);
             if (!EFI_ERROR(st1) && !EFI_ERROR(st2)) {
-                switched = 1;
+                ++luns_updated;
             } else {
-                print_str(L"SlotSwitch: GPT write error!\r\n");
+                write_err = 1;
+                print_str(L"SlotSwitch: GPT write error on LUN!\r\n");
             }
         }
+
         bs->FreePool(arr_buf);
         bs->FreePool(hdr_buf);
     }
+
     bs->FreePool(handles);
-    return switched;
+    return (luns_updated > 0 && !write_err);
 }
 
 static int write_misc_bootonce_bootloader(void) {
@@ -523,19 +639,21 @@ EFI_STATUS efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable) {
         return EFI_SUCCESS;
     }
 
-    /* Safety: direct LUN 4 GPT Attributes flipping without Qualcomm INACTIVE_SLOT_GUID
-     * swapping breaks TypeGUID parity across LUN 0/4. Route safely to Fastboot instead. */
-    (void)do_switch_slot_a;
-    print_str(L"SlotSwitch: Direct slot-a switch disabled for GPT safety. Rebooting to Fastboot...\r\n");
+    print_str(L"SlotSwitch: Switching active slot to Slot A (Android)...\r\n");
+    if (do_switch_slot_a()) {
+        print_str(L"SlotSwitch: Slot A (Android) activated! Rebooting...\r\n");
+        bs->Stall(600000);
+        psci_system_reset();
+        rt->ResetSystem(EfiResetCold, EFI_SUCCESS, 0, NULL);
+        return EFI_SUCCESS;
+    }
+
+    print_str(L"SlotSwitch: Direct slot-a switch failed! Falling back to Fastboot...\r\n");
     if (set_sdam_bootloader() != 0) {
         write_misc_bootonce_bootloader();
     }
     bs->Stall(500000);
     psci_system_reset();
     rt->ResetSystem(EfiResetCold, EFI_SUCCESS, 0, NULL);
-    return EFI_SUCCESS;
-
-    print_str(L"SlotSwitch: LUN 4 (boot_a/boot_b) not visible in UEFI. Returning to menu in 5s...\r\n");
-    bs->Stall(5000000);
     return EFI_SUCCESS;
 }

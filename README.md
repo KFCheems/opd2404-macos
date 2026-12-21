@@ -139,6 +139,14 @@ fastboot reboot
 - **Safari 沙盒限制与视频硬件加速建议**：当前内核开启 `gpu-bundle-system=1` 会触发 IOGPU 校验失败并回退槽位，需保持关闭；而 Safari 的 `com.apple.WebKit.GPU` / `WebContent` 沙盒会拦截 `/Library/GPUBundles/NativeAdrenoMetal.bundle` 映射，导致网页视频与动画回退 CPU 软渲染。改用 **Google Chrome / Edge** 或 **IINA** 可绕过 WebKit 沙盒直接启用 Adreno 750 Metal 渲染与 Iris33 VideoToolbox 硬解。
 ---
 
+### 2026-12-21 晚间更新：AppleKeyStore、企业 WPA/TKIP Wi-Fi 与 `SlotSwitch.efi` GPT 规则校准
+
+- **AppleKeyStore & Apple 账户登录打通**：在 `config/unixnu.toml` 中移除 `opd2404-desktop-window-seconds=360`（保留关键的 `opd2404-a750-smmu-observe=1` 与 `memory-outside=0`，总长度 1006 B ≤ 1023 B），新增 `offline-key-events=1 aks=1 aks-sls=3`。实机 `hw.opd2404_aks_status` 正常计数、`secd` 零 `-26275` 报错，清理失效本地代理后 Apple 账户登录与 iCloud / App Store 守护进程均正常运行。
+- **Wi-Fi WPA/WPA2-Mixed + TKIP 兼容修复**（`patches/opd2404-wifi-tkip-wpa-caps.patch`）：在 `WifiNet.cpp` 的 `kCardCaps` 补齐 `APPLE80211_CAP_TKIP`（bit 1）、`TKIPMIC`（bit 12）、`WPA1`（bit 13）与 `WPA`（bit 15），解决 macOS `airportd` 对 `wpa2-personal-mixed`（`mcast=tkip`）企业 AP 提前报 `-3903` 拒绝关联的问题，实机连接正常。
+- **`SlotSwitch.efi` SM8650 GPT 槽位规则校准**（`efi-tools/slot_switch.c`）：修正 `INACTIVE_SLOT_GUID` 为真机验证值 `77036cd4-03d5-42bb-8ed1-37e5a88baa34`（以及 LUN 0 `vbmeta_system/vbmeta_vendor` 的 `fe3ab853-5b66-4d4a-bf85-8d90af1c2c4a`），同步跨 LUN 0 / 3 / 4 更新高 16 位属性位（Slot A `0x107f` / `0x100f` / `0x1004`，Slot B `0x0002` / `0x0040` / `0x0000`），通过 `efi-tools/build.sh` 零警告编过。
+
+---
+
 ## UFS 存储分区布局（LUN 0 / `sda`）
 
 | 分区 | 名称 | 用途 | macOS 可见性 |
