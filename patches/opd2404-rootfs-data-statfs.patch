@@ -1,0 +1,135 @@
+commit 60c61eac5252dad2f440b21b19b96aeeef2a54fb
+Author: KFCheems <2043979076@qq.com>
+Date:   Mon Dec 21 15:49:14 2026 +0800
+
+    fix(xnu): mirror Data volume statfs onto '/' union and rootfs mounts
+    
+    macOS union-mounts the sealed SystemOS volume over MNT_ROOTFS without
+    setting MNT_ROOTFS on the union mount's mnt_flag (native_union_visflags
+    only adds it to reported f_flags). Match both f_mntonname == "/" and
+    MNT_ROOTFS in vfs_getattr and vfs_get_statfs64, and keep opd_data_bused
+    in sync in vfs_get_statfs64.
+    
+    Verified on OPD2404 (unixnu-boot-usbpoll2-statfs2-2026-12-21.simg):
+    - df -h /: 2.7Gi/138Mi (96%) -> 240Gi/217Gi (10%)
+    - NSFileManager /: free=233,071,120,384, total=257,513,488,384
+
+diff --git a/patches/xnu/opd2404-rootfs-data-statfs.patch b/patches/xnu/opd2404-rootfs-data-statfs.patch
+new file mode 100644
+index 0000000..03139e9
+--- /dev/null
++++ b/patches/xnu/opd2404-rootfs-data-statfs.patch
+@@ -0,0 +1,104 @@
++Mirror /System/Volumes/Data capacity and free block counts onto '/' (both MNT_ROOTFS and union SystemOS).
++
++Applies in both vfs_getattr (getattrlist) and vfs_get_statfs64 (statfs64/df),
++matching either f_mntonname == "/" or MNT_ROOTFS because macOS union-mounts
++the sealed SystemOS volume over MNT_ROOTFS without setting MNT_ROOTFS on mnt_flag.
++
++--- a/bsd/vfs/kpi_vfs.c
+++++ b/bsd/vfs/kpi_vfs.c
++@@ -765,6 +765,50 @@
++ 		}
++ 	}
++ 
+++#if XNU_TARGET_OS_OSX
+++	{
+++		extern uint32_t opd_data_bsize;
+++		extern uint64_t opd_data_blocks, opd_data_bfree, opd_data_bavail, opd_data_bused;
+++
+++		if (strcmp(mp->mnt_vfsstat.f_mntonname, "/System/Volumes/Data") == 0) {
+++			if (VFSATTR_IS_SUPPORTED(vfa, f_blocks) && vfa->f_blocks > 0) {
+++				if (VFSATTR_IS_SUPPORTED(vfa, f_bsize) && vfa->f_bsize > 0) {
+++					opd_data_bsize = vfa->f_bsize;
+++				} else if (mp->mnt_vfsstat.f_bsize > 0) {
+++					opd_data_bsize = mp->mnt_vfsstat.f_bsize;
+++				}
+++				opd_data_blocks = vfa->f_blocks;
+++				if (VFSATTR_IS_SUPPORTED(vfa, f_bfree)) {
+++					opd_data_bfree = vfa->f_bfree;
+++				}
+++				if (VFSATTR_IS_SUPPORTED(vfa, f_bavail)) {
+++					opd_data_bavail = vfa->f_bavail;
+++				}
+++				if (VFSATTR_IS_SUPPORTED(vfa, f_bused)) {
+++					opd_data_bused = vfa->f_bused;
+++				}
+++			}
+++		} else if ((strcmp(mp->mnt_vfsstat.f_mntonname, "/") == 0 ||
+++		            (mp->mnt_flag & MNT_ROOTFS) != 0) && opd_data_blocks > 0) {
+++			if (VFSATTR_IS_SUPPORTED(vfa, f_bsize) && opd_data_bsize > 0) {
+++				vfa->f_bsize = opd_data_bsize;
+++			}
+++			if (VFSATTR_IS_SUPPORTED(vfa, f_blocks)) {
+++				vfa->f_blocks = opd_data_blocks;
+++			}
+++			if (VFSATTR_IS_SUPPORTED(vfa, f_bfree)) {
+++				vfa->f_bfree = opd_data_bfree;
+++			}
+++			if (VFSATTR_IS_SUPPORTED(vfa, f_bavail)) {
+++				vfa->f_bavail = opd_data_bavail;
+++			}
+++			if (VFSATTR_IS_SUPPORTED(vfa, f_bused)) {
+++				vfa->f_bused = opd_data_bused;
+++			}
+++		}
+++	}
+++#endif
+++
++ 	return 0;
++ }
++ 
++--- a/bsd/vfs/vfs_syscalls.c
+++++ b/bsd/vfs/vfs_syscalls.c
++@@ -3813,6 +3813,14 @@
++ 	return error;
++ }
++ 
+++#if XNU_TARGET_OS_OSX
+++uint32_t opd_data_bsize;
+++uint64_t opd_data_blocks;
+++uint64_t opd_data_bfree;
+++uint64_t opd_data_bavail;
+++uint64_t opd_data_bused;
+++#endif
+++
++ void
++ vfs_get_statfs64(struct mount *mp, struct statfs64 *sfs)
++ {
++@@ -3825,6 +3833,27 @@
++ 	sfs->f_blocks = vsfs->f_blocks;
++ 	sfs->f_bfree = vsfs->f_bfree;
++ 	sfs->f_bavail = vsfs->f_bavail;
+++#if XNU_TARGET_OS_OSX
+++	{
+++		extern uint32_t opd_data_bsize;
+++		extern uint64_t opd_data_blocks, opd_data_bfree, opd_data_bavail, opd_data_bused;
+++		if (strcmp(vsfs->f_mntonname, "/System/Volumes/Data") == 0 && vsfs->f_blocks > 0) {
+++			opd_data_bsize = vsfs->f_bsize;
+++			opd_data_blocks = vsfs->f_blocks;
+++			opd_data_bfree = vsfs->f_bfree;
+++			opd_data_bavail = vsfs->f_bavail;
+++			opd_data_bused = vsfs->f_blocks >= vsfs->f_bfree ? vsfs->f_blocks - vsfs->f_bfree : 0;
+++		} else if ((strcmp(vsfs->f_mntonname, "/") == 0 ||
+++		            (mp->mnt_flag & MNT_ROOTFS) != 0) && opd_data_blocks > 0) {
+++			if (opd_data_bsize > 0) {
+++				sfs->f_bsize = opd_data_bsize;
+++			}
+++			sfs->f_blocks = opd_data_blocks;
+++			sfs->f_bfree = opd_data_bfree;
+++			sfs->f_bavail = opd_data_bavail;
+++		}
+++	}
+++#endif
++ 	sfs->f_files = vsfs->f_files;
++ 	sfs->f_ffree = vsfs->f_ffree;
++ 	sfs->f_fsid = vsfs->f_fsid;
+diff --git a/patches/xnu/series b/patches/xnu/series
+index b731ef1..bbbf025 100644
+--- a/patches/xnu/series
++++ b/patches/xnu/series
+@@ -33,3 +33,4 @@ opd2404-workloop-active-eventsource.patch
+ opd2404-pm-quiesce-restart.patch
+ opd2404-ccidx-cache-info.patch
+ opd2404-macos-library-validation.patch
++opd2404-rootfs-data-statfs.patch
