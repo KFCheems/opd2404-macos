@@ -193,7 +193,7 @@ int main(int argc, char **argv) {
         if (verify_slot_b() != 0) return 1;
 
         char cmd[1024];
-        snprintf(cmd, sizeof(cmd), "fastboot -s " PAD_SERIAL " flash unixnu-boot '%s'", simg);
+        snprintf(cmd, sizeof(cmd), "fastboot -s " PAD_SERIAL " -S 256M flash unixnu-boot '%s'", simg);
         printf("[flash] %s\n", cmd);
         fflush(stdout);
         int rc = system(cmd);
