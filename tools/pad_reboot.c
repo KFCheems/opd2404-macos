@@ -14,11 +14,12 @@ static void usage(const char *prog) {
     fprintf(stderr,
         "Usage: %s <command> [--warm]\n"
         "  status              Show live PMK8550 SDAM2 restart_reason status\n"
+        "  android             Arm one-shot Slot A switch (mode=3) and reboot into Android 16\n"
         "  fastboot [--warm]   Arm Fastboot (reason=2) and cleanly reboot\n"
         "  recovery            Arm Recovery (reason=1) and cleanly reboot\n"
-        "  normal              Clear reboot reason (0) and cleanly reboot\n"
-        "  arm <fastboot|fastboot-warm|recovery|normal>\n"
-        "                      Write SDAM2 restart_reason without rebooting\n",
+        "  normal              Clear reboot reason & one-shot flag (0) and cleanly reboot\n"
+        "  arm <android|fastboot|fastboot-warm|recovery|normal>\n"
+        "                      Arm reboot mode without rebooting\n",
         prog);
 }
 
@@ -75,6 +76,8 @@ int main(int argc, char **argv) {
     int mode = -1;
     if (strcmp(target, "normal") == 0) {
         mode = 0;
+    } else if (strcmp(target, "android") == 0 || strcmp(target, "slot-a") == 0) {
+        mode = 3;
     } else if (strcmp(target, "recovery") == 0) {
         mode = 1;
     } else if (strcmp(target, "fastboot") == 0 || strcmp(target, "bootloader") == 0) {

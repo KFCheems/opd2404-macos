@@ -311,18 +311,96 @@ struct _EFI_SIMPLE_FILE_SYSTEM_PROTOCOL {
     EFI_STATUS (*OpenVolume)(EFI_SIMPLE_FILE_SYSTEM_PROTOCOL *This, EFI_FILE_PROTOCOL **Root);
 };
 
+typedef struct {
+    uint32_t MediaId;
+    BOOLEAN  RemovableMedia;
+    BOOLEAN  MediaPresent;
+    BOOLEAN  LogicalPartition;
+    BOOLEAN  ReadOnly;
+    BOOLEAN  WriteCaching;
+    uint32_t BlockSize;
+    uint32_t IoAlign;
+    uint64_t LastBlock;
+} EFI_BLOCK_IO_MEDIA;
+
+typedef struct _EFI_BLOCK_IO_PROTOCOL EFI_BLOCK_IO_PROTOCOL;
+struct _EFI_BLOCK_IO_PROTOCOL {
+    uint64_t Revision;
+    EFI_BLOCK_IO_MEDIA *Media;
+    EFI_STATUS (*Reset)(EFI_BLOCK_IO_PROTOCOL *, BOOLEAN);
+    EFI_STATUS (*ReadBlocks)(EFI_BLOCK_IO_PROTOCOL *, uint32_t MediaId, uint64_t Lba, UINTN BufferSize, void *Buffer);
+    EFI_STATUS (*WriteBlocks)(EFI_BLOCK_IO_PROTOCOL *, uint32_t MediaId, uint64_t Lba, UINTN BufferSize, void *Buffer);
+    EFI_STATUS (*FlushBlocks)(EFI_BLOCK_IO_PROTOCOL *);
+};
+
 static EFI_GUID gLoadedImageGuid = {
     0x5b1b31a1U, 0x9562U, 0x11d2U, {0x8e, 0x3f, 0x00, 0xa0, 0xc9, 0x69, 0x72, 0x3b}
 };
 static EFI_GUID gSimpleFsGuid = {
     0x964e5b22U, 0x6459U, 0x11d2U, {0x8e, 0x39, 0x00, 0xa0, 0xc9, 0x69, 0x72, 0x3b}
 };
+static EFI_GUID gBlockIoGuid = {
+    0x964e5b21U, 0x6459U, 0x11d2U, {0x8e, 0x39, 0x00, 0xa0, 0xc9, 0x69, 0x72, 0x3b}
+};
+
+static uint32_t oneshot_crc32(const uint8_t *data, UINTN len) {
+    uint32_t crc = 0xFFFFFFFFU;
+    for (UINTN i = 0; i < len; ++i) {
+        crc ^= data[i];
+        for (int b = 0; b < 8; ++b) {
+            uint32_t mask = -(crc & 1U);
+            crc = (crc >> 1) ^ (0xEDB88320U & mask);
+        }
+    }
+    return ~crc;
+}
+
+static uint32_t rd_le32(const uint8_t *p) {
+    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+
+static int check_oneshot_mailbox(EFI_HANDLE dev_handle, EFI_BOOT_SERVICES *bs) {
+    EFI_BLOCK_IO_PROTOCOL *bio = NULL;
+    if (EFI_ERROR(bs->HandleProtocol(dev_handle, &gBlockIoGuid, (void **)&bio)) ||
+        !bio || !bio->Media || !bio->Media->MediaPresent || bio->Media->ReadOnly ||
+        bio->Media->BlockSize != 4096U || bio->Media->LastBlock < 256ULL) {
+        return 0;
+    }
+    uint8_t *sec = NULL;
+    if (EFI_ERROR(bs->AllocatePool(2U, 4096ULL, (void **)&sec)) || !sec) {
+        return 0;
+    }
+    /* Sector 206 of the 256-sector reserved tail = LastBlock - 49 */
+    uint64_t lba = bio->Media->LastBlock - 49ULL;
+    int matched = 0;
+    if (!EFI_ERROR(bio->ReadBlocks(bio, bio->Media->MediaId, lba, 4096ULL, sec))) {
+        static const char kMagic[32] = "OPD2404_BOOT_ANDROID_ONCE_V1";
+        int eq = 1;
+        for (int i = 0; i < 32; ++i) {
+            if ((char)sec[i] != kMagic[i]) { eq = 0; break; }
+        }
+        uint32_t ver = rd_le32(sec + 32);
+        uint32_t act = rd_le32(sec + 36);
+        uint32_t crc = rd_le32(sec + 40);
+        if (eq && ver == 1U && act == 1U && crc == oneshot_crc32(sec, 40ULL)) {
+            /* Strictly one-shot: wipe and flush BEFORE launching SlotSwitch */
+            for (UINTN i = 0; i < 4096ULL; ++i) sec[i] = 0;
+            bio->WriteBlocks(bio, bio->Media->MediaId, lba, 4096ULL, sec);
+            if (bio->FlushBlocks) bio->FlushBlocks(bio);
+            matched = 1;
+        }
+    }
+    bs->FreePool(sec);
+    return matched;
+}
 
 static void check_oneshot_android(EFI_HANDLE ImageHandle, EFI_BOOT_SERVICES *bs) {
     EFI_LOADED_IMAGE_PROTOCOL *li = NULL;
     if (EFI_ERROR(bs->HandleProtocol(ImageHandle, &gLoadedImageGuid, (void **)&li)) || !li || !li->DeviceHandle) {
         return;
     }
+    int triggered = check_oneshot_mailbox(li->DeviceHandle, bs);
+
     EFI_SIMPLE_FILE_SYSTEM_PROTOCOL *sfs = NULL;
     if (EFI_ERROR(bs->HandleProtocol(li->DeviceHandle, &gSimpleFsGuid, (void **)&sfs)) || !sfs) {
         return;
@@ -331,14 +409,19 @@ static void check_oneshot_android(EFI_HANDLE ImageHandle, EFI_BOOT_SERVICES *bs)
     if (EFI_ERROR(sfs->OpenVolume(sfs, &root)) || !root) {
         return;
     }
-    EFI_FILE_PROTOCOL *flag = NULL;
-    /* Open read|write (3) so Delete() succeeds; returns EFI_NOT_FOUND on normal boots */
-    if (EFI_ERROR(root->Open(root, &flag, (CHAR16 *)L"\\EFI\\UniXNU\\oneshot_android", 3ULL, 0ULL)) || !flag) {
+    if (!triggered) {
+        EFI_FILE_PROTOCOL *flag = NULL;
+        /* Open read|write (3) so Delete() succeeds; returns EFI_NOT_FOUND on normal boots */
+        if (!EFI_ERROR(root->Open(root, &flag, (CHAR16 *)L"\\EFI\\UniXNU\\oneshot_android", 3ULL, 0ULL)) && flag) {
+            /* Delete flag immediately so it is strictly one-shot */
+            flag->Delete(flag);
+            triggered = 1;
+        }
+    }
+    if (!triggered) {
         root->Close(root);
         return;
     }
-    /* Delete flag immediately so it is strictly one-shot */
-    flag->Delete(flag);
 
     EFI_FILE_PROTOCOL *sw = NULL;
     if (!EFI_ERROR(root->Open(root, &sw, (CHAR16 *)L"\\EFI\\UniXNU\\Tools\\SlotSwitch.efi", 1ULL, 0ULL)) && sw) {

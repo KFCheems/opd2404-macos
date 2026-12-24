@@ -455,12 +455,12 @@ static void readMemoryGiB(double *wiredGiB, double *availGiB) {
 - (void)rebootToAndroid:(id)sender {
     (void)sender;
     NSAlert *alert = [[NSAlert alloc] init];
-    alert.messageText = @"重启以切换到 Android 16？";
-    alert.informativeText = @"将立即温和重启平板进入引导菜单，请确保已保存当前工作。";
-    [alert addButtonWithTitle:@"立即重启"];
+    alert.messageText = @"重启并直接切换到 Android 16？";
+    alert.informativeText = @"将写入一次性切换标记并立即重启，直接进入 A 槽 Android 16（无需手动选择菜单）。请确保已保存当前工作。";
+    [alert addButtonWithTitle:@"切换至 Android 16"];
     [alert addButtonWithTitle:@"取消"];
     if ([alert runModal] == NSAlertFirstButtonReturn) {
-        runSudoCommand(@[@"/sbin/shutdown", @"-r", @"now"], nil);
+        runSudoCommand(@[@"/usr/local/bin/pad-reboot", @"android"], nil);
     }
 }
 

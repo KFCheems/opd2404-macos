@@ -1,0 +1,331 @@
+diff --git a/package/PadUfsBootTrace.inc b/package/PadUfsBootTrace.inc
+index c95283f..501178c 100644
+--- a/package/PadUfsBootTrace.inc
++++ b/package/PadUfsBootTrace.inc
+@@ -114,7 +114,29 @@ static volatile uint32_t gPmicWdtRestoreDefault = 0;
+ static volatile uint32_t gPmicWdtPets = 0;
+ static volatile uint32_t gPmicWdtErrors = 0;
+ 
++// PMK8550 SDAM2 (SID 0, sdam@7100, PPID 0x071) restart_reason (offset 0x48, bits 7:1).
++// Matches stock OPD2404 FDT qcom,reboot-reason + qcom-reboot-reason.c:
++//   0 = normal, 1 = recovery, 2 = bootloader/fastboot, 12 = bootloader + WARM_RESET.
++static IOMemoryMap *gPmicSdam2ObsMap = nullptr;
++static IOMemoryMap *gPmicSdam2ChnMap = nullptr;
++static volatile uint32_t *gPmicSdam2ObsCh = nullptr;
++static volatile uint32_t *gPmicSdam2ChnCh = nullptr;
++static volatile int32_t gPmicSdam2Stage = 0; // 1 = ready & verified, <0 = init error
++static int32_t gPmicSdam2Apid = -1;
++static int32_t gPmicSdam2Owner = -1;
++static uint8_t gPmicSdam2Type = 0;
++static uint8_t gPmicSdam2Subtype = 0;
++static uint8_t gPmicSdam2Init48 = 0;
++static uint8_t gPmicSdam2LastBefore = 0;
++static uint8_t gPmicSdam2LastAfter = 0;
++static volatile int32_t gPmicRebootMode = 0; // 0=normal, 1=recovery, 2=bootloader, 12=bootloader_warm
++static volatile uint32_t gPmicSdam2Writes = 0;
++static volatile uint32_t gPmicSdam2Errors = 0;
++
+ static constexpr uint32_t kPmicPonPbsPpid     = 0x008u; // PMK8550 SID 0, base 0x0800
++static constexpr uint32_t kPmicSdam2Ppid      = 0x071u; // PMK8550 SID 0, sdam@7100
++static constexpr uint8_t  kPmicRegSdamRestart = 0x48u;  // restart_reason: bits [7:1], bit 0 preserved
++static constexpr uint8_t  kPmicResetWarm      = 0x01u;  // PON_POWER_OFF_TYPE_WARM_RESET
+ static constexpr uint8_t  kPmicRegPerphType   = 0x04u;
+ static constexpr uint8_t  kPmicRegPerphSub    = 0x05u;
+ static constexpr uint8_t  kPmicRegIntRtSts    = 0x10u;
+@@ -205,6 +227,52 @@ static bool padPmicSpmiUpdateBitsRaw(uint8_t reg, uint8_t mask, uint8_t val)
+     return padPmicSpmiWrite8Raw(reg, next);
+ }
+ 
++static bool padPmicSdam2Read8Raw(uint8_t reg, uint8_t *out)
++{
++    volatile uint32_t *ch = __atomic_load_n(&gPmicSdam2ObsCh, __ATOMIC_ACQUIRE);
++    if (!ch || !out) return false;
++    ch[0] = (1u << 27) | (uint32_t(reg) << 4); // BR_OP_EXT_READL, bc=0 (1 byte)
++    __asm__ volatile("dsb sy" ::: "memory");
++    if (!padPmicSpmiWait(ch)) return false;
++    *out = static_cast<uint8_t>(ch[6]);
++    return true;
++}
++
++static bool padPmicSdam2Write8Raw(uint8_t reg, uint8_t val)
++{
++    volatile uint32_t *ch = __atomic_load_n(&gPmicSdam2ChnCh, __ATOMIC_ACQUIRE);
++    if (!ch) return false;
++    ch[4] = val;
++    __asm__ volatile("dsb sy" ::: "memory");
++    ch[0] = (0u << 27) | (uint32_t(reg) << 4); // BR_OP_EXT_WRITEL, bc=0 (1 byte)
++    __asm__ volatile("dsb sy" ::: "memory");
++    return padPmicSpmiWait(ch);
++}
++
++static bool padPmicSdam2WriteReasonRaw(uint8_t reason)
++{
++    if (__atomic_load_n(&gPmicSdam2Stage, __ATOMIC_ACQUIRE) != 1) return false;
++    uint8_t before = 0, after = 0;
++    if (!padPmicSdam2Read8Raw(kPmicRegSdamRestart, &before)) {
++        __atomic_add_fetch(&gPmicSdam2Errors, 1u, __ATOMIC_RELAXED);
++        return false;
++    }
++    const uint8_t next = static_cast<uint8_t>((before & 0x01u) | ((reason & 0x7fu) << 1));
++    if (!padPmicSdam2Write8Raw(kPmicRegSdamRestart, next) ||
++        !padPmicSdam2Read8Raw(kPmicRegSdamRestart, &after)) {
++        __atomic_add_fetch(&gPmicSdam2Errors, 1u, __ATOMIC_RELAXED);
++        return false;
++    }
++    gPmicSdam2LastBefore = before;
++    gPmicSdam2LastAfter = after;
++    if (after != next) {
++        __atomic_add_fetch(&gPmicSdam2Errors, 1u, __ATOMIC_RELAXED);
++        return false;
++    }
++    __atomic_add_fetch(&gPmicSdam2Writes, 1u, __ATOMIC_RELAXED);
++    return true;
++}
++
+ static bool padPmicSpmiAcquire(bool emergency)
+ {
+     const uint64_t freq = PadGunyahWatchdog::frequency();
+@@ -309,14 +377,74 @@ static void padPmicWdtInit(uint8_t timeoutSec)
+     }
+     int bestApid = -1;
+     int bestOwner = -1;
++    int sdamApid = -1;
++    int sdamOwner = -1;
+     for (uint32_t i = 0; i < count; ++i) {
+         const uint32_t map = core[(0x2000u + 4u * i) / 4u];
+-        if (!map || ((map >> 8) & 0xfffu) != kPmicPonPbsPpid) continue;
++        if (!map) continue;
++        const uint32_t ppid = (map >> 8) & 0xfffu;
+         const int owner = static_cast<int>(cnfg[i] & 7u);
+-        if (bestApid < 0 || owner == 0) {
++        if (ppid == kPmicPonPbsPpid && (bestApid < 0 || owner == 0)) {
+             bestApid = static_cast<int>(i);
+             bestOwner = owner;
+         }
++        if (ppid == kPmicSdam2Ppid && (sdamApid < 0 || owner == 0)) {
++            sdamApid = static_cast<int>(i);
++            sdamOwner = owner;
++        }
++    }
++    gPmicSdam2Apid = sdamApid;
++    gPmicSdam2Owner = sdamOwner;
++    if (sdamApid >= 0 && sdamOwner == 0) {
++        const uint64_t sObsPa = 0x0c440000ULL + 0x20ULL * static_cast<uint32_t>(sdamApid);
++        const uint64_t sObsBase = sObsPa & ~0xfffULL;
++        const uint32_t sObsOff = static_cast<uint32_t>(sObsPa - sObsBase);
++        const uint64_t sChnPa = 0x0c500000ULL + 0x1000ULL * static_cast<uint32_t>(sdamApid);
++        IODeviceMemory *sObsMem = IODeviceMemory::withRange(sObsBase, 0x1000ULL);
++        IODeviceMemory *sChnMem = IODeviceMemory::withRange(sChnPa, 0x1000ULL);
++        if (sObsMem && sChnMem) {
++            IOMemoryMap *sObsMap = sObsMem->map(kIOMapAnywhere | kIOMapInhibitCache);
++            IOMemoryMap *sChnMap = sChnMem->map(kIOMapAnywhere | kIOMapInhibitCache);
++            sObsMem->release();
++            sChnMem->release();
++            if (sObsMap && sChnMap) {
++                gPmicSdam2ObsMap = sObsMap;
++                gPmicSdam2ChnMap = sChnMap;
++                __atomic_store_n(&gPmicSdam2ObsCh,
++                    reinterpret_cast<volatile uint32_t *>(sObsMap->getVirtualAddress() + sObsOff), __ATOMIC_RELEASE);
++                __atomic_store_n(&gPmicSdam2ChnCh,
++                    reinterpret_cast<volatile uint32_t *>(sChnMap->getVirtualAddress()), __ATOMIC_RELEASE);
++                if (padPmicSpmiAcquire(false)) {
++                    uint8_t st = 0, ss = 0, r48 = 0;
++                    const bool ok = padPmicSdam2Read8Raw(kPmicRegPerphType, &st) &&
++                                    padPmicSdam2Read8Raw(kPmicRegPerphSub, &ss) &&
++                                    padPmicSdam2Read8Raw(kPmicRegSdamRestart, &r48);
++                    padPmicSpmiRelease();
++                    if (ok) {
++                        gPmicSdam2Type = st;
++                        gPmicSdam2Subtype = ss;
++                        gPmicSdam2Init48 = r48;
++                        gPmicSdam2LastBefore = r48;
++                        gPmicSdam2LastAfter = r48;
++                        __atomic_store_n(&gPmicSdam2Stage, 1, __ATOMIC_RELEASE);
++                    } else {
++                        __atomic_store_n(&gPmicSdam2Stage, -8, __ATOMIC_RELEASE);
++                    }
++                } else {
++                    __atomic_store_n(&gPmicSdam2Stage, -7, __ATOMIC_RELEASE);
++                }
++            } else {
++                if (sObsMap) sObsMap->release();
++                if (sChnMap) sChnMap->release();
++                __atomic_store_n(&gPmicSdam2Stage, -6, __ATOMIC_RELEASE);
++            }
++        } else {
++            if (sObsMem) sObsMem->release();
++            if (sChnMem) sChnMem->release();
++            __atomic_store_n(&gPmicSdam2Stage, -5, __ATOMIC_RELEASE);
++        }
++    } else {
++        __atomic_store_n(&gPmicSdam2Stage, sdamApid < 0 ? -3 : -4, __ATOMIC_RELEASE);
+     }
+     gPmicWdtApid = bestApid;
+     gPmicWdtOwner = bestOwner;
+@@ -427,6 +555,97 @@ extern "C" void opd2404_pmic_wdt_arm_emergency(uint8_t seconds)
+     if (locked) padPmicSpmiRelease();
+ }
+ 
++static bool padWriteOneShotAndroid(bool enable, int *errOut);
++
++extern "C" int opd2404_reboot_mode_get(void)
++{
++    return __atomic_load_n(&gPmicRebootMode, __ATOMIC_ACQUIRE);
++}
++
++extern "C" int opd2404_reboot_mode_set(int mode)
++{
++    uint8_t reason = 0;
++    if (mode == 0 || mode == 3) {
++        reason = 0x00u; // normal or one-shot Android via UniXNU UEFI SlotSwitch
++    } else if (mode == 1) {
++        reason = 0x01u; // PON_RESTART_REASON_RECOVERY
++    } else if (mode == 2 || mode == 12) {
++        reason = 0x02u; // PON_RESTART_REASON_BOOTLOADER (Fastboot)
++    } else {
++        return EINVAL;
++    }
++    if (mode == 3) {
++        int err = 0;
++        if (!padWriteOneShotAndroid(true, &err)) {
++            return err ? err : EIO;
++        }
++    } else {
++        int err = 0;
++        (void)padWriteOneShotAndroid(false, &err);
++    }
++    if (__atomic_load_n(&gPmicSdam2Stage, __ATOMIC_ACQUIRE) != 1) {
++        return ENODEV;
++    }
++    if (!padPmicSpmiAcquire(false)) {
++        return EBUSY;
++    }
++    const bool ok = padPmicSdam2WriteReasonRaw(reason);
++    padPmicSpmiRelease();
++    if (!ok) {
++        return EIO;
++    }
++    __atomic_store_n(&gPmicRebootMode, mode, __ATOMIC_RELEASE);
++    return 0;
++}
++
++extern "C" void opd2404_reboot_mode_prepare_reset(void)
++{
++    const int mode = __atomic_load_n(&gPmicRebootMode, __ATOMIC_ACQUIRE);
++    uint8_t reason = 0x00u;
++    bool useWarm = false;
++    if (mode == 1) {
++        reason = 0x01u;
++    } else if (mode == 2) {
++        reason = 0x02u;
++    } else if (mode == 12) {
++        reason = 0x02u;
++        useWarm = true;
++    }
++    const bool locked = padPmicSpmiAcquire(true);
++    if (__atomic_load_n(&gPmicSdam2Stage, __ATOMIC_ACQUIRE) == 1) {
++        (void)padPmicSdam2WriteReasonRaw(reason);
++    }
++    if (__atomic_load_n(&gPmicWdtStage, __ATOMIC_ACQUIRE) == 1) {
++        // Keep 8s PMIC WDT HARD_RESET as a hang-proof safety net; set PS_HOLD type
++        // to WARM_RESET only for explicit mode=12 (bootloader_warm), else HARD_RESET.
++        (void)padPmicSetPsHoldTypeRaw(useWarm ? kPmicResetWarm : kPmicWdResetHard);
++        (void)padPmicWdtProgramRaw(8u, kPmicWdResetHard, true);
++    }
++    if (locked) padPmicSpmiRelease();
++}
++
++extern "C" unsigned opd2404_reboot_status_fmt(char *buf, size_t len)
++{
++    if (!buf || !len) return 0;
++    uint8_t live48 = gPmicSdam2LastAfter;
++    bool liveOk = false;
++    if (__atomic_load_n(&gPmicSdam2Stage, __ATOMIC_ACQUIRE) == 1 && padPmicSpmiAcquire(false)) {
++        liveOk = padPmicSdam2Read8Raw(kPmicRegSdamRestart, &live48);
++        padPmicSpmiRelease();
++    }
++    const int n = snprintf(buf, len,
++        "sdam2=%d(apid=%d,own=%d,ts=%02x:%02x,init=0x%02x,last=0x%02x->0x%02x,live=0x%02x(ok=%d),reason=%u,wr=%u,err=%u) armed_mode=%d\n",
++        __atomic_load_n(&gPmicSdam2Stage, __ATOMIC_ACQUIRE),
++        gPmicSdam2Apid, gPmicSdam2Owner,
++        gPmicSdam2Type, gPmicSdam2Subtype,
++        gPmicSdam2Init48, gPmicSdam2LastBefore, gPmicSdam2LastAfter,
++        live48, liveOk ? 1 : 0, (unsigned)((live48 >> 1) & 0x7fu),
++        __atomic_load_n(&gPmicSdam2Writes, __ATOMIC_RELAXED),
++        __atomic_load_n(&gPmicSdam2Errors, __ATOMIC_RELAXED),
++        __atomic_load_n(&gPmicRebootMode, __ATOMIC_ACQUIRE));
++    return (n > 0) ? static_cast<unsigned>(n) : 0u;
++}
++
+ extern "C" void opd2404_pmic_sw_hard_reset(void)
+ {
+     if (__atomic_load_n(&gPmicWdtStage, __ATOMIC_ACQUIRE) != 1) return;
+@@ -566,6 +785,59 @@ static constexpr uint32_t kPadGpuHangSector = kPadPanicSector - 1;
+ static constexpr uint32_t kPadFrameFirst = 231;
+ static constexpr uint32_t kPadDesktopFrameFirst = kPadFrameFirst - (kPadGpuHangSector - kPadFrameFirst);
+ static constexpr uint32_t kPadDpuSector = kPadDesktopFrameFirst - 1;
++static constexpr uint32_t kPadOneShotSector = kPadDpuSector - 1; // sector 206 = LastBlock - 49
++
++struct PadOneShotMailbox {
++    char magic[32];    // "OPD2404_BOOT_ANDROID_ONCE_V1\0\0\0\0"
++    uint32_t version;  // 1
++    uint32_t action;   // 1 = switch to Slot A (Android 16)
++    uint32_t crc32;    // IEEE CRC32 of first 40 bytes
++    uint8_t reserved[4096 - 44];
++};
++static_assert(sizeof(PadOneShotMailbox) == 4096, "OPD2404 one-shot mailbox must fit one UFS sector");
++
++static uint32_t padOneShotCrc32(const uint8_t *data, size_t len)
++{
++    uint32_t crc = 0xFFFFFFFFu;
++    for (size_t i = 0; i < len; ++i) {
++        crc ^= data[i];
++        for (int b = 0; b < 8; ++b) {
++            const uint32_t mask = -(crc & 1u);
++            crc = (crc >> 1) ^ (0xEDB88320u & mask);
++        }
++    }
++    return ~crc;
++}
++
++static bool padWriteOneShotAndroid(bool enable, int *errOut)
++{
++    if (!padTraceFirst) {
++        if (errOut) *errOut = ENODEV;
++        return false;
++    }
++    auto *buf = static_cast<PadOneShotMailbox *>(IOMallocZero(sizeof(PadOneShotMailbox)));
++    auto *verify = static_cast<PadOneShotMailbox *>(IOMallocZero(sizeof(PadOneShotMailbox)));
++    if (!buf || !verify) {
++        if (buf) IOFree(buf, sizeof(*buf));
++        if (verify) IOFree(verify, sizeof(*verify));
++        if (errOut) *errOut = ENOMEM;
++        return false;
++    }
++    if (enable) {
++        memcpy(buf->magic, "OPD2404_BOOT_ANDROID_ONCE_V1", 28);
++        buf->version = 1u;
++        buf->action = 1u;
++        buf->crc32 = padOneShotCrc32(reinterpret_cast<const uint8_t *>(buf), 40);
++    }
++    const uint64_t lba = padTraceFirst + kPadOneShotSector;
++    bool ok = (hostWrite4k(0, lba, 1, buf, true) == kIOReturnSuccess) &&
++              (hostRead4k(0, lba, 1, verify) == kIOReturnSuccess) &&
++              (memcmp(buf, verify, 44) == 0);
++    IOFree(buf, sizeof(*buf));
++    IOFree(verify, sizeof(*verify));
++    if (!ok && errOut) *errOut = EIO;
++    return ok;
++}
+ static constexpr size_t kPadFrameBlockBytes = 4096 - 48;
+ static constexpr size_t kPadFrameBufferBytes = (kPadGpuHangSector - kPadFrameFirst) * 4096;
+ static constexpr size_t kPadFrameCapacity = (kPadGpuHangSector - kPadFrameFirst) * kPadFrameBlockBytes;
+@@ -2256,7 +2528,7 @@ static void padWriteBootTrace(void *context, wait_result_t result)
+         PE_parse_boot_argn("opd2404-scanout-capture", &capture, sizeof(capture)) && capture == 1;
+     auto *chunk = captureEnabled ? static_cast<PadBootFrameChunk *>(IOMalloc(kPadFrameBufferBytes)) : nullptr;
+     auto *pixels = chunk ? static_cast<uint16_t *>(IOMalloc(kPadFrameCapacity)) : nullptr;
+-    const uint32_t lastSector = window ? kPadDpuSector - 1 : 160;
++    const uint32_t lastSector = window ? kPadOneShotSector - 1 : 160;
+     const uint32_t last = stayInMacos ? lastSector - 1 : lastSector;
+     // Preserve early startup detail and keep recording after the refresh
+     // deadline without expanding the fixed UFS trace window.
