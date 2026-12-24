@@ -614,12 +614,124 @@ static int set_sdam_bootloader(void) {
     return -9;
 }
 
+
+/*
+ * Safe opt-in Slot B retry-count renewer:
+ * - Only operates on boot_b (never touches boot_a or any *_a partition).
+ * - Requires boot_b to be currently active (bit 50 = 1) so it never activates an inactive slot.
+ * - Sets ONLY tries=7 (bits [53:51] -> hi16 bits [5:3] = 0x0038), preserving prio, active,
+ *   successful=0, and unbootable=0 so ABL rollback to Slot A remains intact if a future flash fails.
+ */
+static int do_renew_slot_b(void) {
+    EFI_BOOT_SERVICES *bs = gST->BootServices;
+    UINTN count = 0;
+    EFI_HANDLE *handles = NULL;
+    if (EFI_ERROR(bs->LocateHandleBuffer(ByProtocol, &gEfiBlockIoProtocolGuid, NULL, &count, &handles))) {
+        print_str(L"SlotSwitch: LocateHandleBuffer failed\r\n");
+        return 0;
+    }
+
+    int renewed = 0;
+    int write_err = 0;
+    for (UINTN idx = 0; idx < count; ++idx) {
+        EFI_BLOCK_IO_PROTOCOL *bio = NULL;
+        if (EFI_ERROR(bs->HandleProtocol(handles[idx], &gEfiBlockIoProtocolGuid, (void **)&bio)) || !bio || !bio->Media)
+            continue;
+        if (!bio->Media->MediaPresent || bio->Media->LogicalPartition || bio->Media->ReadOnly)
+            continue;
+        uint32_t bsz = bio->Media->BlockSize;
+        if (bsz != 512 && bsz != 4096) continue;
+
+        void *hdr_buf = NULL;
+        if (EFI_ERROR(bs->AllocatePool(2, bsz, &hdr_buf))) continue;
+        if (EFI_ERROR(bio->ReadBlocks(bio, bio->Media->MediaId, 1, bsz, hdr_buf))) {
+            bs->FreePool(hdr_buf);
+            continue;
+        }
+        GPT_HEADER *hdr = (GPT_HEADER *)hdr_buf;
+        if (hdr->Signature != 0x5452415020494645ULL || hdr->SizeOfPartitionEntry != 128 ||
+            hdr->NumberOfPartitionEntries == 0 || hdr->NumberOfPartitionEntries > 256) {
+            bs->FreePool(hdr_buf);
+            continue;
+        }
+        uint32_t arr_bytes = hdr->NumberOfPartitionEntries * hdr->SizeOfPartitionEntry;
+        uint32_t arr_alloc = (arr_bytes + bsz - 1) & ~(bsz - 1);
+        void *arr_buf = NULL;
+        if (EFI_ERROR(bs->AllocatePool(2, arr_alloc, &arr_buf))) {
+            bs->FreePool(hdr_buf);
+            continue;
+        }
+        if (EFI_ERROR(bio->ReadBlocks(bio, bio->Media->MediaId, hdr->PartitionEntryLBA, arr_alloc, arr_buf))) {
+            bs->FreePool(arr_buf);
+            bs->FreePool(hdr_buf);
+            continue;
+        }
+
+        int dirty = 0;
+        GPT_ENTRY *ents = (GPT_ENTRY *)arr_buf;
+        for (uint32_t i = 0; i < hdr->NumberOfPartitionEntries; ++i) {
+            if (is_empty_guid(ents[i].TypeGUID)) continue;
+            if (!wstr_eq(ents[i].PartitionName, L"boot_b", 36)) continue;
+            uint64_t hi_b = (ents[i].Attributes >> 48) & 0xFFFFULL;
+            if ((hi_b & 0x0004ULL) == 0) {
+                print_str(L"SlotSwitch: boot_b is not active; refusing renew\r\n");
+                break;
+            }
+            uint64_t new_hi = (hi_b & ~0x0038ULL) | 0x0038ULL;
+            if (new_hi != hi_b) {
+                ents[i].Attributes = (ents[i].Attributes & ~(0xFFFFULL << 48)) | (new_hi << 48);
+                dirty = 1;
+            }
+            renewed = 1;
+            break;
+        }
+
+        if (dirty) {
+            uint32_t arr_crc = calc_crc32((const uint8_t *)arr_buf, arr_bytes);
+            hdr->PartitionEntryArrayCRC32 = arr_crc;
+            hdr->HeaderCRC32 = 0;
+            hdr->HeaderCRC32 = calc_crc32((const uint8_t *)hdr_buf, hdr->HeaderSize);
+
+            EFI_STATUS st1 = bio->WriteBlocks(bio, bio->Media->MediaId, hdr->PartitionEntryLBA, arr_alloc, arr_buf);
+            EFI_STATUS st2 = bio->WriteBlocks(bio, bio->Media->MediaId, hdr->MyLBA, bsz, hdr_buf);
+
+            void *bak_buf = NULL;
+            if (!EFI_ERROR(bs->AllocatePool(2, bsz, &bak_buf))) {
+                if (!EFI_ERROR(bio->ReadBlocks(bio, bio->Media->MediaId, hdr->AlternateLBA, bsz, bak_buf))) {
+                    GPT_HEADER *bh = (GPT_HEADER *)bak_buf;
+                    if (bh->Signature == 0x5452415020494645ULL) {
+                        bio->WriteBlocks(bio, bio->Media->MediaId, bh->PartitionEntryLBA, arr_alloc, arr_buf);
+                        bh->PartitionEntryArrayCRC32 = arr_crc;
+                        bh->HeaderCRC32 = 0;
+                        bh->HeaderCRC32 = calc_crc32((const uint8_t *)bak_buf, bh->HeaderSize);
+                        bio->WriteBlocks(bio, bio->Media->MediaId, bh->MyLBA, bsz, bak_buf);
+                    }
+                }
+                bs->FreePool(bak_buf);
+            }
+            if (bio->FlushBlocks) bio->FlushBlocks(bio);
+            if (EFI_ERROR(st1) || EFI_ERROR(st2)) {
+                write_err = 1;
+                print_str(L"SlotSwitch: boot_b GPT write error!\r\n");
+            }
+        }
+
+        bs->FreePool(arr_buf);
+        bs->FreePool(hdr_buf);
+        if (renewed) break;
+    }
+
+    bs->FreePool(handles);
+    return (renewed && !write_err);
+}
+
 EFI_STATUS efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable) {
     gST = SystemTable;
     EFI_BOOT_SERVICES *bs = SystemTable->BootServices;
     EFI_RUNTIME_SERVICES *rt = SystemTable->RuntimeServices;
 
     int want_fastboot = 0;
+    int want_renew_b = 0;
     EFI_LOADED_IMAGE_PROTOCOL *loaded = NULL;
     if (!EFI_ERROR(bs->HandleProtocol(ImageHandle, &gEfiLoadedImageProtocolGuid, (void **)&loaded)) &&
         loaded && loaded->LoadOptions && loaded->LoadOptionsSize >= 2) {
@@ -627,7 +739,23 @@ EFI_STATUS efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable) {
         size_t chars = loaded->LoadOptionsSize / 2;
         if (wstr_contains(opts, chars, L"fastboot")) {
             want_fastboot = 1;
+        } else if (wstr_contains(opts, chars, L"renew-b")) {
+            want_renew_b = 1;
         }
+    }
+
+    if (want_renew_b) {
+        print_str(L"SlotSwitch: Renewing boot_b retry counter (tries=7)...\r\n");
+        if (do_renew_slot_b()) {
+            print_str(L"SlotSwitch: boot_b tries=7 renewed! Rebooting...\r\n");
+            bs->Stall(400000);
+            psci_system_reset();
+            rt->ResetSystem(EfiResetCold, EFI_SUCCESS, 0, NULL);
+            return EFI_SUCCESS;
+        }
+        print_str(L"SlotSwitch: renew-b aborted (no changes written or write error).\r\n");
+        bs->Stall(800000);
+        return EFI_SUCCESS;
     }
 
     if (want_fastboot) {

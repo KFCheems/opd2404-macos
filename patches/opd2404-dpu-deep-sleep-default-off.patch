@@ -1,0 +1,13 @@
+diff --git a/package/PadDpuPower.cpp b/package/PadDpuPower.cpp
+index 97857e3..6b2e55d 100644
+--- a/package/PadDpuPower.cpp
++++ b/package/PadDpuPower.cpp
+@@ -18,7 +18,7 @@
+ extern "C" {
+ volatile int opd2404_dpu_qos_enable = 1;
+ volatile int opd2404_dpu_dvfs_enable = 1;
+-volatile int opd2404_dpu_deep_sleep_enable = 1;
++volatile int opd2404_dpu_deep_sleep_enable = 0;
+ volatile int opd2404_dpu_mdp_override_khz = 0;
+ }
+ 
