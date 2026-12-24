@@ -1,0 +1,1587 @@
+diff --git a/package/KernelSupport.c b/package/KernelSupport.c
+index b645f4f..3ff9b6f 100644
+--- a/package/KernelSupport.c
++++ b/package/KernelSupport.c
+@@ -116,9 +116,22 @@ extern void opd2404_pmic_wdt_disable(void) __attribute__((weak_import));
+ extern void opd2404_pmic_wdt_arm_emergency(uint8_t) __attribute__((weak_import));
+ extern void opd2404_pmic_sw_hard_reset(void) __attribute__((weak_import));
+ extern void opd2404_sdi_disable_atomic(void) __attribute__((weak_import));
++extern int opd2404_reboot_mode_get(void) __attribute__((weak_import));
++extern int opd2404_reboot_mode_set(int) __attribute__((weak_import));
++extern void opd2404_reboot_mode_prepare_reset(void) __attribute__((weak_import));
++extern unsigned opd2404_reboot_status_fmt(char *, size_t) __attribute__((weak_import));
+ extern unsigned opd2404_pmic_report(char *, size_t) __attribute__((weak_import));
+ extern int opd2404_fastchg_get_enable(void) __attribute__((weak_import));
+ extern int opd2404_fastchg_set_enable(int) __attribute__((weak_import));
++extern int opd2404_svooc_get_enable(void) __attribute__((weak_import));
++extern int opd2404_svooc_set_enable(int) __attribute__((weak_import));
++extern int opd2404_svooc_get_max_ma(void) __attribute__((weak_import));
++extern int opd2404_svooc_set_max_ma(int) __attribute__((weak_import));
++extern int opd2404_bypass_get_mode(void) __attribute__((weak_import));
++extern int opd2404_bypass_set_mode(int) __attribute__((weak_import));
++extern int opd2404_bypass_get_limit(void) __attribute__((weak_import));
++extern int opd2404_bypass_set_limit(int) __attribute__((weak_import));
++extern int opd2404_bypass_get_active(void) __attribute__((weak_import));
+ extern int opd2404_gpu_fault_reset(int) __attribute__((weak_import));
+ extern volatile int opd2404_ufs_zerocopy_enable __attribute__((weak_import));
+ extern volatile int opd2404_ufs_coherent_enable __attribute__((weak_import));
+@@ -573,6 +586,91 @@ pad_fastchg_enable SYSCTL_HANDLER_ARGS
+ SYSCTL_PROC(_hw, OID_AUTO, opd2404_fastchg_enable, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+     NULL, 0, pad_fastchg_enable, "I", "OPD2404 macOS PD/QC fast charging control (0=5V standard, 1=enabled)");
+ 
++static int
++pad_svooc_enable SYSCTL_HANDLER_ARGS
++{
++    if (!opd2404_svooc_get_enable || !opd2404_svooc_set_enable) {
++        return ENODEV;
++    }
++    int enabled = opd2404_svooc_get_enable();
++    int error = sysctl_handle_int(oidp, &enabled, 0, req);
++    if (error || !req->newptr) {
++        return error;
++    }
++    if (proc_suser(current_proc()) != 0) {
++        return EPERM;
++    }
++    return opd2404_svooc_set_enable(enabled);
++}
++SYSCTL_PROC(_hw, OID_AUTO, opd2404_svooc_enable, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
++    NULL, 0, pad_svooc_enable, "I", "OPD2404 dual-SC8547A SuperVOOC 2:1 charge pump enable (0=off, 1=on)");
++
++static int
++pad_svooc_max_ma SYSCTL_HANDLER_ARGS
++{
++    if (!opd2404_svooc_get_max_ma || !opd2404_svooc_set_max_ma) {
++        return ENODEV;
++    }
++    int ma = opd2404_svooc_get_max_ma();
++    int error = sysctl_handle_int(oidp, &ma, 0, req);
++    if (error || !req->newptr) {
++        return error;
++    }
++    if (proc_suser(current_proc()) != 0) {
++        return EPERM;
++    }
++    return opd2404_svooc_set_max_ma(ma);
++}
++SYSCTL_PROC(_hw, OID_AUTO, opd2404_svooc_max_ma, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
++    NULL, 0, pad_svooc_max_ma, "I", "OPD2404 SuperVOOC max input current cap in mA (1500..6100, default 4000)");
++
++static int
++pad_bypass_mode SYSCTL_HANDLER_ARGS
++{
++    if (!opd2404_bypass_get_mode || !opd2404_bypass_set_mode) {
++        return ENODEV;
++    }
++    int mode = opd2404_bypass_get_mode();
++    int error = sysctl_handle_int(oidp, &mode, 0, req);
++    if (error || !req->newptr) {
++        return error;
++    }
++    if (proc_suser(current_proc()) != 0) {
++        return EPERM;
++    }
++    return opd2404_bypass_set_mode(mode);
++}
++SYSCTL_PROC(_hw, OID_AUTO, opd2404_bypass_mode, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
++    NULL, 0, pad_bypass_mode, "I", "OPD2404 PM8550B bypass charging mode (0=off, 1=force, 2=smart_limit)");
++
++static int
++pad_bypass_limit SYSCTL_HANDLER_ARGS
++{
++    if (!opd2404_bypass_get_limit || !opd2404_bypass_set_limit) {
++        return ENODEV;
++    }
++    int pct = opd2404_bypass_get_limit();
++    int error = sysctl_handle_int(oidp, &pct, 0, req);
++    if (error || !req->newptr) {
++        return error;
++    }
++    if (proc_suser(current_proc()) != 0) {
++        return EPERM;
++    }
++    return opd2404_bypass_set_limit(pct);
++}
++SYSCTL_PROC(_hw, OID_AUTO, opd2404_bypass_limit, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
++    NULL, 0, pad_bypass_limit, "I", "OPD2404 smart bypass SOC ceiling in percent (50..95, hysteresis 5%)");
++
++static int
++pad_bypass_active SYSCTL_HANDLER_ARGS
++{
++    int active = opd2404_bypass_get_active ? opd2404_bypass_get_active() : 0;
++    return sysctl_handle_int(oidp, &active, 0, req);
++}
++SYSCTL_PROC(_hw, OID_AUTO, opd2404_bypass_active, CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_LOCKED,
++    NULL, 0, pad_bypass_active, "I", "OPD2404 PM8550B bypass charging live active state (0=charging, 1=bypass)");
++
+ static int
+ pad_thermal_status SYSCTL_HANDLER_ARGS
+ {
+@@ -888,6 +986,36 @@ pad_psci_status SYSCTL_HANDLER_ARGS
+ SYSCTL_PROC(_hw, OID_AUTO, opd2404_psci_status, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
+     NULL, 0, pad_psci_status, "A", "OPD2404 SM8650 PSCI 1.0 read-only capability probe");
+ 
++static int
++pad_reboot_mode SYSCTL_HANDLER_ARGS
++{
++    int value = opd2404_reboot_mode_get ? opd2404_reboot_mode_get() : 0;
++    const int error = sysctl_handle_int(oidp, &value, 0, req);
++    if (error != 0 || req->newptr == USER_ADDR_NULL) {
++        return error;
++    }
++    if (!opd2404_reboot_mode_set) {
++        return ENODEV;
++    }
++    return opd2404_reboot_mode_set(value);
++}
++SYSCTL_PROC(_hw, OID_AUTO, opd2404_reboot_mode, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
++    NULL, 0, pad_reboot_mode, "I", "OPD2404 PMK8550 SDAM2 reboot target (0=normal, 1=recovery, 2=fastboot, 12=fastboot_warm)");
++
++static int
++pad_reboot_status SYSCTL_HANDLER_ARGS
++{
++    char text[256];
++    if (opd2404_reboot_status_fmt) {
++        opd2404_reboot_status_fmt(text, sizeof(text));
++    } else {
++        snprintf(text, sizeof(text), "sdam2=0 unavailable\n");
++    }
++    return SYSCTL_OUT(req, text, strlen(text) + 1);
++}
++SYSCTL_PROC(_hw, OID_AUTO, opd2404_reboot_status, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
++    NULL, 0, pad_reboot_status, "A", "OPD2404 PMK8550 SDAM2 restart_reason live diagnostic");
++
+ extern unsigned armcpu_pad_sgi_probe(char *out, unsigned size) __attribute__((weak_import));
+ 
+ static int
+@@ -1440,6 +1568,20 @@ SYSCTL_PROC(_hw, OID_AUTO, opd2404_gpu_max_level, CTLTYPE_INT | CTLFLAG_RW | CTL
+     NULL, 0, pad_gpu_max_level, "I", "Optional maximum A750 DCVS OPP level (0=auto, 1..12)");
+ #endif
+ 
++int opd2404_perf_mode = 1;
++static int
++pad_perf_mode SYSCTL_HANDLER_ARGS
++{
++    int value = __atomic_load_n(&opd2404_perf_mode, __ATOMIC_RELAXED);
++    const int error = sysctl_handle_int(NULL, &value, 0, req);
++    if (error || !req->newptr) return error;
++    if (value < 0 || value > 2) return EINVAL;
++    __atomic_store_n(&opd2404_perf_mode, value, __ATOMIC_RELAXED);
++    return 0;
++}
++SYSCTL_PROC(_hw, OID_AUTO, opd2404_perf_mode, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
++    NULL, 0, pad_perf_mode, "I", "OPD2404 CPU/thermal performance tier (0=eco, 1=balanced, 2=turbo)");
++
+ static int
+ pad_monotonic_clock SYSCTL_HANDLER_ARGS
+ {
+@@ -1481,6 +1623,24 @@ pad_halt_restart(unsigned int type)
+         }
+         return (int32_t)pad_psci_system_off();
+     case kPERestartCPU:
++        if (opd2404_reboot_mode_prepare_reset) {
++            opd2404_reboot_mode_prepare_reset();
++        } else if (opd2404_pmic_wdt_arm_emergency) {
++            opd2404_pmic_wdt_arm_emergency(8);
++        }
++        if (opd2404_sdi_disable_atomic) {
++            opd2404_sdi_disable_atomic();
++        }
++        {
++            const int32_t rc = (int32_t)pad_psci_system_reset();
++            if (opd2404_pmic_wdt_arm_emergency) {
++                opd2404_pmic_wdt_arm_emergency(2);
++            }
++            if (opd2404_pmic_sw_hard_reset) {
++                opd2404_pmic_sw_hard_reset();
++            }
++            return rc;
++        }
+     case kPEPanicRestartCPU:
+     case kPEPanicRestartCPUNoCallouts:
+         if (opd2404_pmic_wdt_arm_emergency) {
+diff --git a/package/PadPmicGlink.cpp b/package/PadPmicGlink.cpp
+index 90f91b4..fb1c7e8 100644
+--- a/package/PadPmicGlink.cpp
++++ b/package/PadPmicGlink.cpp
+@@ -25,6 +25,11 @@ uint32_t qcom_ucsi_tick(uint8_t *) __attribute__((weak_import));
+ bool qcom_ucsi_polling(void) __attribute__((weak_import));
+ bool opd2404_sc8547_init(void) __attribute__((weak_import));
+ bool opd2404_sc8547_set_pdqc_config(void) __attribute__((weak_import));
++void opd2404_sc8547_update_batt(bool, int32_t, int32_t, int32_t) __attribute__((weak_import));
++bool opd2404_sc8547_start_svooc(void) __attribute__((weak_import));
++void opd2404_sc8547_stop_svooc(void) __attribute__((weak_import));
++int opd2404_sc8547_svooc_state(void) __attribute__((weak_import));
++int opd2404_svooc_get_enable(void) __attribute__((weak_import));
+ unsigned opd2404_sc8547_report(char *, size_t) __attribute__((weak_import));
+ extern volatile int32_t opd2404_thermal_now[5] __attribute__((weak_import));
+ }
+@@ -88,7 +93,12 @@ struct Session {
+     uint32_t attachPolls;
+     uint32_t hvWaitPolls;
+     bool weSuspendedCharger;
++    bool svoocTried;
++    bool svoocSuspendedBuck;
++    bool svoocDropQcSent;
+     bool bypassActive;
++    bool autoBypassActive;
++    bool userBypassLatched;
+     bool fccInitialized;
+     bool fastPollNeeded;
+     uint32_t fastPollMs;
+@@ -160,6 +170,9 @@ volatile unsigned fastrpcActive;
+ volatile unsigned audioActive;
+ volatile int fastchgEnabled = 1;
+ volatile int otgEnabled = 1;
++volatile int bypassMode = 0;       // 0=off, 1=force immediate bypass (>=20% SOC), 2=smart limit hysteresis
++volatile int bypassLimitPct = 80;  // 50..95, default 80 (hysteresis 5%)
++volatile int bypassActiveNow = 0;  // live 0/1 read-only status
+ unsigned started;
+ int step;
+ void phase(int value) { __atomic_store_n(&step, value, __ATOMIC_RELEASE); }
+@@ -174,10 +187,18 @@ void kick(void *ctx) {
+     __asm__ volatile("dsb sy" ::: "memory");
+ }
+ void resetFastChargeSession(Session *s) {
++    if (opd2404_sc8547_update_batt) opd2404_sc8547_update_batt(false, 0, 2500, 0);
++    if (opd2404_sc8547_stop_svooc) opd2404_sc8547_stop_svooc();
+     s->attachPolls = 0;
+     s->hvWaitPolls = 0;
+     s->weSuspendedCharger = false;
++    s->svoocTried = false;
++    s->svoocSuspendedBuck = false;
++    s->svoocDropQcSent = false;
+     s->bypassActive = false;
++    s->autoBypassActive = false;
++    s->userBypassLatched = false;
++    __atomic_store_n(&bypassActiveNow, 0, __ATOMIC_RELEASE);
+     s->fccInitialized = false;
+     s->fastPollNeeded = false;
+     s->fastPollMs = 2000u;
+@@ -218,6 +239,7 @@ void evaluateFastCharge(Session *s, const PadBatteryReading &r) {
+     }
+ 
+     if (!enabled) {
++        if (opd2404_sc8547_stop_svooc) opd2404_sc8547_stop_svooc();
+         if (s->chg.pdRequestedMv > 5000u) {
+             enqueueSetCmd(s, kBatterySet, kBattPropPdConfig, 5000u);
+             s->chg.pdRequestedMv = 5000u;
+@@ -275,6 +297,7 @@ void evaluateFastCharge(Session *s, const PadBatteryReading &r) {
+     const bool isCdp = !isPd && !isQc && !isVooc && (adap == 3);
+ 
+     if (s->chg.thermalSuspended) {
++        if (opd2404_sc8547_stop_svooc) opd2404_sc8547_stop_svooc();
+         if (s->chg.pdRequestedMv > 5000u) {
+             enqueueSetCmd(s, kBatterySet, kBattPropPdConfig, 5000u);
+             s->chg.pdRequestedMv = 5000u;
+@@ -308,6 +331,88 @@ void evaluateFastCharge(Session *s, const PadBatteryReading &r) {
+         }
+     }
+ 
++    // 0b. SuperVOOC dual-SC8547A 2:1 charge-pump coordination:
++    //     Feed live battery metrics to PadSc8547; while SuperVOOC is handshaking or active,
++    //     keep PM8550B buck suspended (kBattPropChgEnable=0) so charge pumps own VBUS->VBAT.
++    const int32_t socPctNow = (valid & (1u << Capacity)) && v[Capacity] >= 0 ? (v[Capacity] + 50) / 100 : 0;
++    const int bMode = __atomic_load_n(&bypassMode, __ATOMIC_ACQUIRE);
++    const int bLimit = __atomic_load_n(&bypassLimitPct, __ATOMIC_ACQUIRE);
++    bool wantUserBypass = false;
++    if (bMode == 1) {
++        s->userBypassLatched = (socPctNow >= 20);
++        wantUserBypass = s->userBypassLatched;
++    } else if (bMode == 2) {
++        if (!s->userBypassLatched) {
++            if (socPctNow >= bLimit) s->userBypassLatched = true;
++        } else {
++            if (socPctNow <= (bLimit - 5) || socPctNow < 20) s->userBypassLatched = false;
++        }
++        wantUserBypass = s->userBypassLatched;
++    } else {
++        s->userBypassLatched = false;
++    }
++    if (opd2404_sc8547_update_batt) {
++        opd2404_sc8547_update_batt(true, vbattUv / 1000, temp, socPctNow);
++    }
++    int svSt = opd2404_sc8547_svooc_state ? opd2404_sc8547_svooc_state() : 0;
++    if (wantUserBypass && svSt > 0 && opd2404_sc8547_stop_svooc) {
++        opd2404_sc8547_stop_svooc();
++        svSt = 0;
++    }
++    if (svSt > 0) {
++        if (!s->svoocSuspendedBuck || ((valid & (1u << ChargerEnabled)) && v[ChargerEnabled] != 0)) {
++            enqueueSetCmd(s, kBatterySet, kBattPropChgEnable, 0u);
++            s->svoocSuspendedBuck = true;
++            s->weSuspendedCharger = true;
++        }
++        if (s->chg.appliedIclUa != 500000u) {
++            enqueueSetCmd(s, kUsbSet, kUsbPropIcl, 500000u);
++            s->chg.appliedIclUa = 500000u;
++            s->chg.targetIclUa = 500000u;
++        }
++        s->chg.mode = 9; // SuperVOOC 2:1 Charge Pump
++        s->fastPollNeeded = true;
++        s->fastPollMs = (svSt == 1) ? 500u : 1500u;
++        return;
++    }
++    if (s->svoocSuspendedBuck) {
++        enqueueSetCmd(s, kBatterySet, kBattPropChgEnable, 1u);
++        s->svoocSuspendedBuck = false;
++        s->weSuspendedCharger = false;
++        s->fastPollNeeded = true;
++        s->fastPollMs = 500u;
++    }
++    const bool svoocAllowed = opd2404_sc8547_start_svooc && opd2404_svooc_get_enable &&
++                              opd2404_svooc_get_enable() != 0 && allowHv && !wantUserBypass &&
++                              vbattUv < 4380000 && socPctNow < 92;
++    if (svoocAllowed && !s->svoocTried && (isDcp || isVooc || isQc) && s->attachPolls >= 1) {
++        if (vbusUv >= 7000000) {
++            // Already at 9V QC (e.g. plugged in before macOS boot): drop QC to 5V first
++            if (!s->svoocDropQcSent) {
++                enqueueSetCmd(s, kBatterySet, kBattPropQcConfig, 5000u);
++                s->chg.qcRequestedMv = 5000u;
++                s->svoocDropQcSent = true;
++                s->fastPollNeeded = true;
++                s->fastPollMs = 800u;
++                return;
++            }
++        } else {
++            s->svoocTried = true;
++            enqueueSetCmd(s, kBatterySet, kBattPropChgEnable, 0u);
++            enqueueSetCmd(s, kUsbSet, kUsbPropIcl, 500000u);
++            s->chg.appliedIclUa = 500000u;
++            s->chg.targetIclUa = 500000u;
++            s->svoocSuspendedBuck = true;
++            s->weSuspendedCharger = true;
++            if (opd2404_sc8547_start_svooc()) {
++                s->chg.mode = 9;
++                s->fastPollNeeded = true;
++                s->fastPollMs = 500u;
++                return;
++            }
++        }
++    }
++
+     // 1. Exact Android oplus_wired_qc_config_work / oplus_wired_pd_config_work HV sequence:
+     //    Step A: Trigger QC detect once on dedicated DCP chargers (never on SDP/CDP).
+     if (isDcp && allowHv && !s->chg.qcDetectSent && s->attachPolls >= 2) {
+@@ -467,11 +572,13 @@ void evaluateFastCharge(Session *s, const PadBatteryReading &r) {
+     }
+     const bool fullCutoff = (status == 4) || (socPct >= 100 && vbattUv >= 4420000);
+     const bool hotBypass = (socPct >= 90 && maxSocTempMc >= 72000);
+-    if (!s->bypassActive) {
+-        if (fullCutoff || hotBypass) s->bypassActive = true;
++    if (!s->autoBypassActive) {
++        if (fullCutoff || hotBypass) s->autoBypassActive = true;
+     } else {
+-        if (socPct < 85 || (socPct <= 95 && maxSocTempMc < 65000)) s->bypassActive = false;
++        if (!fullCutoff && (socPct < 85 || maxSocTempMc < 65000)) s->autoBypassActive = false;
+     }
++    s->bypassActive = wantUserBypass || s->autoBypassActive;
++    __atomic_store_n(&bypassActiveNow, s->bypassActive ? 1 : 0, __ATOMIC_RELEASE);
+     if (s->bypassActive) {
+         targetFcc = 0u;
+     }
+@@ -979,7 +1086,6 @@ int run(Session *s) {
+                 // Handles both live hotplug (BC_OTG_ENABLE) and boot-time already-plugged docks/hubs.
+                 const bool wantOtg = (__atomic_load_n(&otgEnabled, __ATOMIC_ACQUIRE) != 0);
+                 const int32_t cid = (s->reading.valid & (1u << CidStatus)) ? s->reading.value[CidStatus] : 0;
+-                const int32_t tc = (s->reading.valid & (1u << TypecMode)) ? s->reading.value[TypecMode] : 0;
+                 const int32_t usbUv = (s->reading.valid & (1u << UsbVoltage)) ? s->reading.value[UsbVoltage] : 0;
+                 const bool ucsiSrc = (qcom_ucsi_power_source && qcom_ucsi_power_source());
+                 // Safeguard against missed BC_OTG_DISABLE on abrupt unplug: if CID=0 and UCSI is not Source,
+@@ -994,7 +1100,9 @@ int run(Session *s) {
+                     s->otgRearmPending = true;
+                     clock_interval_to_deadline(60000, kMillisecondScale, &s->nextIdleDrpRefresh);
+                 }
+-                const bool needBoost = wantOtg && !online && (s->otgOnline || ucsiSrc || (cid != 0 && tc != 0));
++                // Only force PM8550B 5V OTG boost when ADSP explicitly signaled BC_OTG_ENABLE (passive
++                // non-PD OTG device), never on boot-time PD docks where forcing boost blocks PD Sink charging.
++                const bool needBoost = wantOtg && !online && s->otgOnline;
+                 const int wantBoost = needBoost ? 1 : 0;
+                 if (s->vbusBoostApplied != wantBoost) {
+                     enqueueSetCmd(s, kUsbSet, kUsbPropOtgVbusEn, static_cast<uint32_t>(wantBoost));
+@@ -1280,6 +1388,43 @@ extern "C" int opd2404_usb_otg_set_enable(int enable) {
+     return 0;
+ }
+ 
++extern "C" int opd2404_bypass_get_mode(void) {
++    return __atomic_load_n(&bypassMode, __ATOMIC_ACQUIRE);
++}
++
++extern "C" int opd2404_bypass_set_mode(int mode) {
++    if (mode < 0 || mode > 2) return 22;
++    __atomic_store_n(&bypassMode, mode, __ATOMIC_RELEASE);
++    if (glinkLock) {
++        IOLockLock(glinkLock);
++        if (activeSession) {
++            if (mode == 0) activeSession->userBypassLatched = false;
++            activeSession->changed = true;
++        }
++        IOLockUnlock(glinkLock);
++    }
++    return 0;
++}
++
++extern "C" int opd2404_bypass_get_limit(void) {
++    return __atomic_load_n(&bypassLimitPct, __ATOMIC_ACQUIRE);
++}
++
++extern "C" int opd2404_bypass_set_limit(int pct) {
++    if (pct < 50 || pct > 95) return 22;
++    __atomic_store_n(&bypassLimitPct, pct, __ATOMIC_RELEASE);
++    if (glinkLock) {
++        IOLockLock(glinkLock);
++        if (activeSession) activeSession->changed = true;
++        IOLockUnlock(glinkLock);
++    }
++    return 0;
++}
++
++extern "C" int opd2404_bypass_get_active(void) {
++    return __atomic_load_n(&bypassActiveNow, __ATOMIC_ACQUIRE);
++}
++
+ extern "C" unsigned opd2404_pmic_report(char *out, size_t room) {
+     int stage = __atomic_load_n(&step, __ATOMIC_ACQUIRE);
+     if (!stage || stage == -11) return 0;
+@@ -1294,6 +1439,7 @@ extern "C" unsigned opd2404_pmic_report(char *out, size_t room) {
+         "enabled=%d health=%d type=%d gauge=%d adapter=%d subtype=%d collapse=%d fv=%d published=%u "
+         "fastchg=%u mode=%u hv=%u therm_susp=%u pd_mv=%u qc_mv=%u fv_set=%u tgt_icl=%u app_icl=%u "
+         "tgt_fcc=%u app_fcc=%u ceil_icl=%u cmd=%u/%u/%u/%u last=%x:%u=%u(rc=%d) "
++        "bypass(m=%d,lim=%d,act=%d) "
+         "otg(en=%u,on=%u,boost=%u/%u,cid=%d,tc=%d,cc=%d,ntf=%u/%u,lastn=0x%x,rearm=%u)\n",
+         stage, t.up, t.rx, t.tx, t.cycles, t.reading.valid, v[Online], v[Status], v[Capacity],
+         v[Voltage], v[Current], v[Charge], v[Temperature], v[UsbVoltage], v[UsbVoltageMax],
+@@ -1303,6 +1449,9 @@ extern "C" unsigned opd2404_pmic_report(char *out, size_t room) {
+         c.qcRequestedMv, c.appliedFvMv, c.targetIclUa, c.appliedIclUa, c.targetFccUa, c.appliedFccUa,
+         c.collapseCeilingUa, c.cmdSent, c.cmdOk, c.cmdErr, c.cmdTimeout, c.lastSetOp, c.lastSetId,
+         c.lastSetVal, c.lastSetRc,
++        __atomic_load_n(&bypassMode, __ATOMIC_RELAXED),
++        __atomic_load_n(&bypassLimitPct, __ATOMIC_RELAXED),
++        __atomic_load_n(&bypassActiveNow, __ATOMIC_RELAXED),
+         t.otgEnabled, t.otgOnline, t.vbusBoostOn, t.vbusBoostCmdCount, v[CidStatus], v[TypecMode],
+         v[TypecCcOrientation], t.otgNotifyCount, t.cidNotifyCount, t.lastNotifyCode, t.otgRearmCount);
+     if (n <= 0 || static_cast<size_t>(n) >= room) return 0;
+diff --git a/package/PadSc8547.cpp b/package/PadSc8547.cpp
+index 54f22ef..7f24193 100644
+--- a/package/PadSc8547.cpp
++++ b/package/PadSc8547.cpp
+@@ -1,16 +1,23 @@
+ // SPDX-License-Identifier: BSD-2-Clause-Patent
+-// OPD2404 Dual SC8547A Charge-Pump / VOOCPHY I2C Controller (Master SE2 @ 0x988000, Slave SE0 @ 0x980000).
+-// Matches stock oplus_chg_v2.ko sc8547_voocphy_hw_setting(SETTING_REASON_PDQC) and
+-// sc8547_slave_hw_setting(SETTING_REASON_PDQC) so PM8550B 9V PD/QC negotiation never trips SC8547A OVP
+-// or conflicts with VOOCPHY D+/D- lines.
++// OPD2404 Dual SC8547A 2:1 Charge-Pump & SuperVOOC 7-bit VOOCPHY Controller
++// Master SC8547A: QUPv3 I2C Hub SE2 @ 0x988000 (addr 0x6f, IRQ TLMM GPIO 59)
++// Slave  SC8547A: QUPv3 I2C Hub SE0 @ 0x980000 (addr 0x6f)
++// Registers & 7-bit VOOCPHY protocol verified from official OnePlus OPD2404 Android 16
++// sources (oplus_sc8547.c, oplus_sc8547_slave.c, oplus_voocphy.c, stock-fdt.bin).
+ #include <IOKit/IOLib.h>
+ #include <IOKit/IODeviceMemory.h>
++#include <kern/clock.h>
++#include <kern/thread.h>
+ #include <libkern/c++/OSSharedPtr.h>
+ #include <libkern/libkern.h>
+ #include <stdint.h>
+ #include "GeniI2c.h"
+ #include "PadQupSerialVote.h"
+ 
++extern "C" {
++bool opd2404_wcd_usbss_set_vooc(bool enable) __attribute__((weak_import));
++}
++
+ namespace {
+ 
+ // SM8650 (OPD2404) stock FDT + gcc-pineapple.c constants for QUP I2C Hub SE2 (Master) and SE0 (Slave)
+@@ -19,6 +26,7 @@ constexpr uint64_t kTlmm = 0x0f100000ULL;
+ constexpr uint64_t kSe[2] = { 0x00988000ULL, 0x00980000ULL }; // [0]=Master (SE2), [1]=Slave (SE0)
+ constexpr uint64_t kSeSize = 0x4000ULL;
+ constexpr uint8_t kSc8547Addr = 0x6fu;
++constexpr unsigned kMasterIrqGpio = 59u;
+ 
+ // GCC_QUPV3_I2C_S_AHB (BIT 7), CORE (BIT 8), S0 (BIT 10, 0x17004/0x17008), S2 (BIT 12, 0x1703c/0x17040)
+ constexpr uint32_t kGccVoteOff = 0x52008u;
+@@ -30,6 +38,79 @@ constexpr uint32_t kGccHalts[4] = { 0x23000u, 0x23004u, 0x1703cu, 0x17004u };
+ constexpr uint32_t kHubClkCfg = (2u << 4) | 1u;                      // 0x21
+ constexpr uint32_t kHubSclCounters = (7u << 20) | (10u << 10) | 24u; // 0x00702818
+ 
++// SC8547 / SC8547A constants (verified from oplus_sc8547.h / stock-fdt.bin)
++constexpr uint8_t kSc8547aDevId = 0x67u;
++constexpr uint8_t kDtOvpReg = 0x36u;
++constexpr uint8_t kDtOcpReg = 0x0bu; // 3.6A per CP
++
++// VOOCPHY 7-bit protocol constants (verified from oplus_voocphy.h / oplus_voocphy.c)
++constexpr uint8_t kSvoocHead = 0x04u;
++constexpr uint8_t kVooc3Head = 0x03u;
++constexpr uint8_t kVooc2Head = 0x05u;
++constexpr uint8_t kSvoocInvertHead = 0x01u;
++constexpr uint8_t kVooc3InvertHead = 0x06u;
++
++constexpr uint8_t kCmdGetBattVol      = 0x01u;
++constexpr uint8_t kCmdIsVbusOk        = 0x02u;
++constexpr uint8_t kCmdAskCurrentLevel = 0x03u;
++constexpr uint8_t kCmdAskFastchgOrnot = 0x04u;
++constexpr uint8_t kCmdTellModel       = 0x05u;
++constexpr uint8_t kCmdTellUsbBad      = 0x09u;
++constexpr uint8_t kCmdIdentification  = 0x0cu;
++constexpr uint8_t kCmdAskBatModel     = 0x0du;
++constexpr uint8_t kCmdCheckCommuProc  = 0xf1u;
++constexpr uint8_t kCmdTellModelProc   = 0xf2u;
++constexpr uint8_t kCmdAskBattSysProc  = 0xf3u;
++constexpr uint8_t kCmdUnknown         = 0xffu;
++
++constexpr uint16_t kPredataSvooc  = 0x2002u;
++constexpr uint16_t kPredataVooc30 = 0xa001u;
++constexpr uint8_t kRxDoneFlag     = 0x02u;
++constexpr uint8_t kTxWrFailFlag   = 0x08u;
++
++// OPD2404 stock-fdt.bin svooc_batt_sys_curve (6 rows x 7 bits)
++constexpr uint8_t kSvoocBattSysCurve[6][7] = {
++    { 0, 1, 0, 1, 0, 0, 0 },
++    { 1, 1, 1, 1, 0, 0, 0 },
++    { 0, 0, 1, 1, 0, 1, 0 },
++    { 1, 1, 1, 1, 0, 0, 0 },
++    { 0, 0, 1, 0, 1, 1, 1 },
++    { 1, 1, 1, 0, 0, 0, 0 },
++};
++
++// Safety thresholds (mV / mA / centi-C)
++constexpr int32_t kVbusDiffLowMv     = 100;  // DEFUALT_VBUS_LOW
++constexpr int32_t kVbusDiffHighMv    = 200;  // DEFUALT_VBUS_HIGH
++constexpr int32_t kSlaveEnableThrMa  = 1400; // OPD2404 FDT slave_cp_enable_thr
++constexpr int32_t kSlaveDisableThrMa = 1100; // OPD2404 FDT slave_cp_disable_thr_high
++constexpr int32_t kMaxVbusCutMv      = 10600;
++constexpr int32_t kMaxIbusTotalCutMa = 6500;
++constexpr int32_t kMaxVbatCutMv      = 4420;
++constexpr int32_t kMaxTempCutCc      = 4500; // 45.00 C
++constexpr int32_t kMinTempCutCc      = 500;  // 5.00 C
++
++enum SvoocState : uint8_t {
++    kSvoocIdle = 0,
++    kSvoocHandshaking = 1,
++    kSvoocCharging = 2,
++    kSvoocCooldown = 3,
++};
++
++enum SvoocExitReason : uint8_t {
++    kExitNone = 0,
++    kExitUnplug = 1,
++    kExitDisabled = 2,
++    kExitHandshakeTimeout = 3,
++    kExitCommTimeout = 4,
++    kExitTemp = 5,
++    kExitFull = 6,
++    kExitHwFault = 7,
++    kExitVbusOvp = 8,
++    kExitIbusOcp = 9,
++    kExitUsbBad = 10,
++    kExitWcdFail = 11,
++};
++
+ struct Region {
+     OSSharedPtr<IOMemoryMap> keep;
+     uintptr_t va = 0;
+@@ -39,11 +120,13 @@ struct Sc8547State {
+     IOLock *lock = nullptr;
+     Region gcc17, gcc23, gccVote;
+     Region pins[4];
++    Region irqPin;
+     Region se[2];
+     GeniI2c bus[2];
+     bool initialized = false;
+     bool ready = false;
+     bool present[2] = {};
++    bool is8547a[2] = {};
+     uint8_t devId[2] = {};
+     uint8_t reg04[2] = {};
+     uint8_t reg07[2] = {};
+@@ -51,12 +134,78 @@ struct Sc8547State {
+     uint32_t pdqcCalls = 0;
+     uint32_t i2cFail = 0;
+     int stage = 0;
++
++    // Live battery feed from PadPmicGlink
++    bool battOnline = false;
++    int32_t battVbattMv = 3800;
++    int32_t battTempCc = 2500;
++    int32_t battSocPct = 50;
++
++    // SuperVOOC worker & runtime state
++    bool threadStarted = false;
++    bool wantActive = false;
++    bool wcdSwitched = false;
++    SvoocState svState = kSvoocIdle;
++    SvoocExitReason lastExit = kExitNone;
++    uint8_t adapterType = 0; // 1=VOOC20, 2=VOOC30, 3=SVOOC
++    uint8_t adapterModelVer = 0;
++    uint8_t adapterModelDetectCnt = 3;
++    bool askVooc3Detect = false;
++    uint8_t voocHead = kSvoocInvertHead;
++    bool voocMoveHead = false;
++    bool startValidFrame = false;
++    bool fastchgAllow = false;
++    bool adapterRandStart = false;
++    bool adapterCheckOk = false;
++    bool askBatModelFinished = false;
++    uint8_t askCmd = kCmdUnknown;
++    uint8_t preAskCmd = kCmdUnknown;
++    uint8_t checkCommuCnt = 0;
++    uint8_t askCheckCnt = 3;
++    uint8_t modelCnt = 0;
++    uint8_t askBattSys = 0;
++    uint8_t randL = 0, randH = 0;
++    uint8_t codeIdTempL = 0, codeIdTempH = 0;
++    uint16_t codeIdLocal = 0xffffu;
++    uint16_t codeIdFar = 0;
++    uint8_t vbusStatus = 0; // 0=unk, 1=normal, 2=high, 3=low
++    uint8_t curExpect100 = 30; // units of 100 mA (e.g. 30 = 3.0A)
++    uint8_t lastSentCur100 = 0;
++    uint8_t needChangeCur = 0;
++    bool masterCpOn = false;
++    bool slaveCpOn = false;
++
++    // Telemetry
++    uint32_t rxCount = 0;
++    uint32_t txCount = 0;
++    uint32_t txFailCount = 0;
++    uint32_t svAttempts = 0;
++    uint8_t lastRx = 0;
++    uint8_t lastFlag = 0;
++    uint8_t lastIntFlag = 0;
++    int32_t cpVbusMv = 0;
++    int32_t cpVsysMv = 0;
++    int32_t cpVbatMv = 0;
++    int32_t cpMasterIbusMa = 0;
++    int32_t cpSlaveIbusMa = 0;
++    uint64_t startNs = 0;
++    uint64_t lastRxNs = 0;
++    uint64_t lastAdcNs = 0;
+ };
+ 
+ Sc8547State gSc;
++volatile int gSvoocEnable = 1;
++volatile int gSvoocMaxMa = 4000; // Safe default ~38W (4.0A @ ~9.5V); live tunable up to 6100 mA (67W)
++
++uint64_t nowNs() {
++    uint64_t t = 0;
++    clock_get_uptime(&t);
++    uint64_t ns = 0;
++    absolutetime_to_nanoseconds(t, &ns);
++    return ns;
++}
+ 
+-bool mapRegion(uint64_t phys, uint64_t length, Region &region)
+-{
++bool mapRegion(uint64_t phys, uint64_t length, Region &region) {
+     IODeviceMemory *memory = IODeviceMemory::withRange(phys, length);
+     if (!memory) return false;
+     region.keep = OSSharedPtr<IOMemoryMap>(memory->map(kIOMapAnywhere | kIOMapInhibitCache), OSNoRetain);
+@@ -66,21 +215,18 @@ bool mapRegion(uint64_t phys, uint64_t length, Region &region)
+ }
+ 
+ inline uint32_t rd32(uintptr_t base, uint32_t reg) { return *reinterpret_cast<volatile uint32_t *>(base + reg); }
+-inline void wr32(uintptr_t base, uint32_t reg, uint32_t value)
+-{
++inline void wr32(uintptr_t base, uint32_t reg, uint32_t value) {
+     *reinterpret_cast<volatile uint32_t *>(base + reg) = value;
+     __asm__ volatile("dsb sy" ::: "memory");
+ }
+ 
+ uint32_t ioRd(void *ctx, uint32_t reg) { return rd32(reinterpret_cast<uintptr_t>(ctx), reg); }
+-void ioWr(void *ctx, uint32_t reg, uint32_t value)
+-{
++void ioWr(void *ctx, uint32_t reg, uint32_t value) {
+     if (reg == GENI_SE_IRQ_EN) value &= ~GENI_SE_M_IRQ_EN;
+     wr32(reinterpret_cast<uintptr_t>(ctx), reg, value);
+ }
+ 
+-int geniPoll(GeniI2c &g)
+-{
++int geniPoll(GeniI2c &g) {
+     for (unsigned attempt = 0; attempt < 2; ++attempt) {
+         for (unsigned i = 0; i < 4000; ++i) {
+             const int r = geni_i2c_poll(&g);
+@@ -94,8 +240,7 @@ int geniPoll(GeniI2c &g)
+     return -2;
+ }
+ 
+-bool scReadReg(unsigned idx, uint8_t reg, uint8_t &val)
+-{
++bool scReadReg(unsigned idx, uint8_t reg, uint8_t &val) {
+     if (idx >= 2 || !gSc.se[idx].va) return false;
+     if (geni_i2c_start_read(&gSc.bus[idx], reg) != 0) { ++gSc.i2cFail; return false; }
+     if (geniPoll(gSc.bus[idx]) != 0) return false;
+@@ -103,28 +248,58 @@ bool scReadReg(unsigned idx, uint8_t reg, uint8_t &val)
+     return true;
+ }
+ 
+-bool scWriteReg(unsigned idx, uint8_t reg, uint8_t val)
+-{
++bool scWriteReg(unsigned idx, uint8_t reg, uint8_t val) {
+     if (idx >= 2 || !gSc.se[idx].va) return false;
+     if (geni_i2c_start_write(&gSc.bus[idx], reg, val) != 0) { ++gSc.i2cFail; return false; }
+     return geniPoll(gSc.bus[idx]) == 0;
+ }
+ 
+-bool setupPins()
+-{
++// SMBus little-endian word write: { reg, val & 0xff, (val >> 8) & 0xff }
++bool scWriteWord(unsigned idx, uint8_t reg, uint16_t val) {
++    if (idx >= 2 || !gSc.se[idx].va) return false;
++    const uint8_t buf[3] = { reg, static_cast<uint8_t>(val & 0xffu), static_cast<uint8_t>((val >> 8) & 0xffu) };
++    if (geni_i2c_start_write_bytes(&gSc.bus[idx], buf, 3u) != 0) { ++gSc.i2cFail; return false; }
++    return geniPoll(gSc.bus[idx]) == 0;
++}
++
++// SMBus little-endian word read: byte0 -> bits[7:0], byte1 -> bits[15:8]
++bool scReadWord(unsigned idx, uint8_t reg, uint16_t &val) {
++    if (idx >= 2 || !gSc.se[idx].va) return false;
++    if (geni_i2c_start_read_bytes(&gSc.bus[idx], &reg, 1u, 2u) != 0) { ++gSc.i2cFail; return false; }
++    if (geniPoll(gSc.bus[idx]) != 0) return false;
++    val = static_cast<uint16_t>(gSc.bus[idx].rx & 0xffffu);
++    return true;
++}
++
++// Big-endian 2-byte ADC block read (matches i2c_smbus_read_i2c_block_data(client, reg, 2, buf))
++bool scReadAdcRaw(unsigned idx, uint8_t reg, uint16_t &raw) {
++    uint16_t w = 0;
++    if (!scReadWord(idx, reg, w)) return false;
++    raw = static_cast<uint16_t>(((w & 0xffu) << 8) | ((w >> 8) & 0xffu));
++    return true;
++}
++
++bool irqAsserted() {
++    if (!gSc.irqPin.va) return false;
++    // TLMM GPIO_IN_OUT is at offset +0x04, bit 0 = input level; SC8547A INT is active-low.
++    return (rd32(gSc.irqPin.va, 0x04u) & 1u) == 0u;
++}
++
++bool setupPins() {
+     // Master SE2: gpio68 (SDA), gpio69 (SCL); Slave SE0: gpio64 (SDA), gpio65 (SCL).
+-    // Stock FDT: function i2chub0_se{0,2} = mux 1, 2 mA drive (0<<6), internal pull-up (3).
+     const unsigned i2cPins[4] = { 68, 69, 64, 65 };
+     for (unsigned i = 0; i < 4; ++i) {
+         if (!mapRegion(kTlmm + static_cast<uint64_t>(i2cPins[i]) * 0x1000ULL, 0x1000, gSc.pins[i]))
+             return false;
+         wr32(gSc.pins[i].va, 0, (1u << 2) | 3u);
+     }
++    if (mapRegion(kTlmm + static_cast<uint64_t>(kMasterIrqGpio) * 0x1000ULL, 0x1000, gSc.irqPin)) {
++        wr32(gSc.irqPin.va, 0, 0u); // GPIO input, no-pull (external pull-up on SC8547A INT)
++    }
+     return true;
+ }
+ 
+-bool setupClocks()
+-{
++bool setupClocks() {
+     if (!mapRegion(kGcc + 0x17000ULL, 0x1000, gSc.gcc17) ||
+         !mapRegion(kGcc + 0x23000ULL, 0x1000, gSc.gcc23) ||
+         !mapRegion(kGcc + 0x52000ULL, 0x1000, gSc.gccVote))
+@@ -153,8 +328,7 @@ bool setupClocks()
+     return ok;
+ }
+ 
+-bool setupBus(unsigned b)
+-{
++bool setupBus(unsigned b) {
+     if (!mapRegion(kSe[b], kSeSize, gSc.se[b])) return false;
+     const uintptr_t se = gSc.se[b].va;
+     const uint32_t proto = (rd32(se, GENI_FW_REVISION) >> 8) & 0xffu;
+@@ -174,38 +348,49 @@ bool setupBus(unsigned b)
+     return geni_i2c_prepare(&gSc.bus[b], &io, kSc8547Addr, &cfg) == 0;
+ }
+ 
+-void refreshRegsLocked(unsigned idx)
+-{
++void refreshRegsLocked(unsigned idx) {
+     if (!gSc.present[idx]) return;
+     scReadReg(idx, 0x04u, gSc.reg04[idx]);
+     scReadReg(idx, 0x07u, gSc.reg07[idx]);
+     scReadReg(idx, 0x2bu, gSc.reg2b[idx]);
+ }
+ 
+-bool applyPdqcLocked()
+-{
++void setMasterCpLocked(bool enable) {
++    if (!gSc.present[0]) return;
++    scWriteReg(0, 0x07u, enable ? 0x84u : 0x04u);
++    gSc.masterCpOn = enable;
++}
++
++void setSlaveCpLocked(bool enable) {
++    if (!gSc.present[1]) return;
++    uint8_t val = enable ? (gSc.is8547a[1] ? 0x81u : 0x85u) : (gSc.is8547a[1] ? 0x01u : 0x05u);
++    scWriteReg(1, 0x07u, val);
++    gSc.slaveCpOn = enable;
++}
++
++bool applyPdqcLocked() {
+     bool any = false;
+-    // Master SC8547A (oplus_chg_v2.ko sc8547_voocphy_hw_setting case 5 = SETTING_REASON_PDQC)
+-    // ovp_reg from OPD2404 stock FDT = 0x36 (12V VAC/VBUS OVP), VOOCPHY off (0x2b = 0x00).
+     if (gSc.present[0]) {
+         bool ok = scWriteReg(0, 0x00u, 0x2eu) &&
+-                  scWriteReg(0, 0x04u, 0x36u) &&
++                  scWriteReg(0, 0x04u, kDtOvpReg) &&
+                   scWriteReg(0, 0x02u, 0x01u) &&
+                   scWriteReg(0, 0x07u, 0x04u) &&
+                   scWriteReg(0, 0x09u, 0x10u) &&
+                   scWriteReg(0, 0x11u, 0x00u) &&
+                   scWriteReg(0, 0x2bu, 0x00u);
++        gSc.masterCpOn = false;
+         refreshRegsLocked(0);
+         any = any || ok;
+     }
+-    // Slave SC8547A (oplus_chg_v2.ko sc8547_slave_hw_setting case 5 = SETTING_REASON_PDQC)
+     if (gSc.present[1]) {
++        const uint8_t r07 = gSc.is8547a[1] ? 0x01u : 0x05u;
+         bool ok = scWriteReg(1, 0x02u, 0x01u) &&
+-                  scWriteReg(1, 0x04u, 0x36u) &&
+-                  scWriteReg(1, 0x07u, 0x05u) &&
++                  scWriteReg(1, 0x04u, kDtOvpReg) &&
++                  scWriteReg(1, 0x07u, r07) &&
+                   scWriteReg(1, 0x09u, 0x00u) &&
+                   scWriteReg(1, 0x11u, 0x00u) &&
+                   scWriteReg(1, 0x2bu, 0x00u);
++        gSc.slaveCpOn = false;
+         refreshRegsLocked(1);
+         any = any || ok;
+     }
+@@ -213,8 +398,579 @@ bool applyPdqcLocked()
+     return any;
+ }
+ 
+-void initLocked()
+-{
++// Compute safe target SuperVOOC input current (units of 100 mA) from user cap, temp & VBAT
++uint8_t computeTargetCurrent100Locked() {
++    int32_t maxMa = __atomic_load_n(&gSvoocMaxMa, __ATOMIC_ACQUIRE);
++    if (maxMa < 1500) maxMa = 1500;
++    if (maxMa > 6100) maxMa = 6100;
++
++    // Thermal derating (centi-C)
++    const int32_t t = gSc.battTempCc;
++    if (t >= 4300) {
++        if (maxMa > 1800) maxMa = 1800;
++    } else if (t >= 4100) {
++        if (maxMa > 2500) maxMa = 2500;
++    } else if (t >= 3800) {
++        if (maxMa > 3500) maxMa = 3500;
++    } else if (t < 1200) {
++        if (maxMa > 2000) maxMa = 2000;
++    }
++
++    // Battery voltage CV taper
++    const int32_t vb = gSc.battVbattMv;
++    if (vb >= 4390) {
++        if (maxMa > 1800) maxMa = 1800;
++    } else if (vb >= 4350) {
++        if (maxMa > 2500) maxMa = 2500;
++    } else if (vb >= 4300) {
++        if (maxMa > 3500) maxMa = 3500;
++    }
++
++    // Single CP fallback safety if slave absent
++    if (!gSc.present[1] && maxMa > 3000) maxMa = 3000;
++
++    uint8_t c100 = static_cast<uint8_t>(maxMa / 100);
++    if (c100 < 15u) c100 = 15u;
++    if (c100 > 61u) c100 = 61u;
++    return c100;
++}
++
++void updateAdcLocked() {
++    if (!gSc.present[0]) return;
++    uint16_t raw = 0;
++    uint8_t flg = 0;
++    if (scReadReg(0, 0x0fu, flg)) gSc.lastIntFlag = flg;
++    if (scReadAdcRaw(0, 0x15u, raw)) gSc.cpVbusMv = static_cast<int32_t>(raw & 0x0fffu) * 375 / 100;
++    if (scReadAdcRaw(0, 0x19u, raw)) gSc.cpVsysMv = static_cast<int32_t>(raw) * 125 / 100;
++    if (scReadAdcRaw(0, 0x1bu, raw)) gSc.cpVbatMv = static_cast<int32_t>(raw) * 125 / 100;
++    if (gSc.masterCpOn && scReadAdcRaw(0, 0x13u, raw)) {
++        gSc.cpMasterIbusMa = static_cast<int32_t>(raw) * 1875 / 1000;
++    } else {
++        gSc.cpMasterIbusMa = 0;
++    }
++    if (gSc.present[1] && gSc.slaveCpOn && scReadAdcRaw(1, 0x13u, raw)) {
++        gSc.cpSlaveIbusMa = static_cast<int32_t>(raw) * 1875 / 1000;
++    } else {
++        gSc.cpSlaveIbusMa = 0;
++    }
++    gSc.lastAdcNs = nowNs();
++}
++
++void stopSvoocLocked(SvoocExitReason reason) {
++    setSlaveCpLocked(false);
++    setMasterCpLocked(false);
++    if (gSc.present[0]) {
++        scWriteReg(0, 0x2bu, 0x00u); // VOOC_CTRL disable
++        scWriteReg(0, 0x30u, 0x7fu); // mask VOOC IRQs
++        scWriteReg(0, 0x09u, 0x10u); // disable WDT
++        scWriteReg(0, 0x11u, 0x00u); // ADC off
++    }
++    if (gSc.present[1]) {
++        scWriteReg(1, 0x09u, 0x00u); // disable WDT
++        scWriteReg(1, 0x11u, 0x00u); // ADC off
++    }
++    applyPdqcLocked();
++
++    const bool needWcdRestore = gSc.wcdSwitched;
++    gSc.wcdSwitched = false;
++    gSc.wantActive = false;
++    gSc.svState = kSvoocIdle;
++    gSc.lastExit = reason;
++    gSc.cpMasterIbusMa = 0;
++    gSc.cpSlaveIbusMa = 0;
++
++    if (needWcdRestore && opd2404_wcd_usbss_set_vooc) {
++        IOLockUnlock(gSc.lock);
++        opd2404_wcd_usbss_set_vooc(false);
++        IOLockLock(gSc.lock);
++    }
++}
++
++bool startSvoocHardwareLocked() {
++    if (!gSc.present[0]) return false;
++
++    // Reset protocol state
++    gSc.adapterType = 3; // ADAPTER_SVOOC default
++    gSc.adapterModelVer = 0;
++    gSc.adapterModelDetectCnt = 3;
++    gSc.askVooc3Detect = false;
++    gSc.voocHead = kSvoocInvertHead;
++    gSc.voocMoveHead = false;
++    gSc.startValidFrame = false;
++    gSc.fastchgAllow = false;
++    gSc.adapterRandStart = false;
++    gSc.adapterCheckOk = false;
++    gSc.askBatModelFinished = false;
++    gSc.askCmd = kCmdUnknown;
++    gSc.preAskCmd = kCmdUnknown;
++    gSc.checkCommuCnt = 0;
++    gSc.askCheckCnt = 3;
++    gSc.modelCnt = 0;
++    gSc.askBattSys = 0;
++    gSc.codeIdLocal = 0xffffu;
++    gSc.codeIdFar = 0;
++    gSc.vbusStatus = 0;
++    gSc.curExpect100 = computeTargetCurrent100Locked();
++    gSc.lastSentCur100 = 0;
++    gSc.needChangeCur = 0;
++    gSc.masterCpOn = false;
++    gSc.slaveCpOn = false;
++    gSc.rxCount = 0;
++    gSc.txCount = 0;
++    gSc.txFailCount = 0;
++    gSc.lastRx = 0;
++    gSc.lastFlag = 0;
++    gSc.lastIntFlag = 0;
++    gSc.lastExit = kExitNone;
++    ++gSc.svAttempts;
++
++    // 1. Configure Master SC8547A for SVOOC + VOOCPHY (oplus_sc8547.c sc8547_svooc_hw_setting + sc8547_init_vooc)
++    const uint8_t mOvp = 0x20u | (kDtOvpReg & 0x1fu); // VBAT_OVP
++    const uint8_t mOcp = 0x20u | (kDtOcpReg & 0x0fu); // UCP_5MS + 3.6A OCP
++    scWriteReg(0, 0x00u, mOvp);
++    scWriteReg(0, 0x02u, 0x01u); // VAC_OVP 12V
++    scWriteReg(0, 0x04u, 0x50u); // VBUS_OVP 10V
++    scWriteReg(0, 0x05u, mOcp);  // IBUS_OCP 3.6A + UCP 5ms
++    scWriteReg(0, 0x07u, 0x04u); // CP OFF
++    scWriteReg(0, 0x09u, 0x13u); // WDT 1000ms (bit7=0 -> 2:1 mode)
++    scWriteReg(0, 0x0du, 0x70u); // PMID2OUT_UVP_OVP
++    scWriteReg(0, 0x11u, 0x80u); // ADC_EN
++    scWriteReg(0, 0x33u, 0xd1u); // Loose_det=1
++    scWriteReg(0, 0x3au, 0x60u); // bit6 hold time 800us
++
++    // Predata = 0x0000, DPDM & VOOCPHY IRQ unmask
++    scWriteWord(0, 0x31u, 0x0000u);
++    scWriteReg(0, 0x21u, 0x21u);
++    scWriteReg(0, 0x22u, 0x00u);
++    scWriteReg(0, 0x2cu, 0x00u);
++    scWriteReg(0, 0x2du, 0x00u);
++    scWriteReg(0, 0x30u, 0x05u); // unmask RX_DONE (bit1) & TX_WR_FAIL (bit3)
++
++    // 2. Configure Slave SC8547A for SVOOC 2:1 (CP still OFF until IBUS >= 1.4A)
++    if (gSc.present[1]) {
++        const uint8_t sOcp = (gSc.is8547a[1] ? 0x10u : 0x20u) | (kDtOcpReg & 0x0fu);
++        const uint8_t sR07 = gSc.is8547a[1] ? 0x01u : 0x05u;
++        scWriteReg(1, 0x00u, kDtOvpReg & 0x7fu);
++        scWriteReg(1, 0x02u, 0x01u); // VAC_OVP 12V
++        scWriteReg(1, 0x04u, 0x50u); // VBUS_OVP 10V
++        scWriteReg(1, 0x05u, sOcp);  // IBUS_OCP 3.6A
++        scWriteReg(1, 0x09u, 0x03u); // WDT 1000ms, 2:1 mode
++        scWriteReg(1, 0x3cu, 0x40u); // VBUS_IN_RANGE disable
++        scWriteReg(1, 0x11u, 0x80u); // ADC_EN
++        scWriteReg(1, 0x07u, sR07);  // CP OFF
++        scWriteReg(1, 0x0du, 0x70u);
++    }
++
++    // 3. Switch WCD939x D+/D- to VOOCPHY (unlock while calling PadDp)
++    bool wcdOk = false;
++    if (opd2404_wcd_usbss_set_vooc) {
++        IOLockUnlock(gSc.lock);
++        wcdOk = opd2404_wcd_usbss_set_vooc(true);
++        IOLockLock(gSc.lock);
++    }
++    if (!wcdOk) {
++        stopSvoocLocked(kExitWcdFail);
++        return false;
++    }
++    gSc.wcdSwitched = true;
++
++    // 4. Clear stale RX/flag and trigger VOOCPHY handshake (0x2B = 0x81)
++    uint16_t dummy = 0;
++    scReadWord(0, 0x2eu, dummy);
++    scWriteReg(0, 0x2bu, 0x81u);
++    refreshRegsLocked(0);
++    gSc.startNs = nowNs();
++    gSc.lastRxNs = gSc.startNs;
++    gSc.svState = kSvoocHandshaking;
++    return true;
++}
++
++inline void writeMesgMask(uint8_t mask, uint8_t &pdata, uint8_t val) {
++    uint8_t shift = 0;
++    uint8_t m = mask;
++    while (m && !(m & 1u)) { m >>= 1; ++shift; }
++    pdata = static_cast<uint8_t>((pdata & ~mask) | ((val << shift) & mask));
++}
++
++void convertTx10Bits(uint8_t &tx0, uint8_t &tx1, bool moveHead) {
++    const uint32_t src = (static_cast<uint32_t>(tx1 & 0x03u) << 8) | tx0;
++    uint32_t dst = 0;
++    for (unsigned i = 0; i < 10u; ++i) {
++        if ((src >> i) & 1u) dst |= (1u << (9u - i));
++    }
++    if (moveHead) dst >>= 1;
++    tx1 = static_cast<uint8_t>((dst >> 8) & 0x03u);
++    tx0 = static_cast<uint8_t>(dst & 0xffu);
++}
++
++bool handleVoocRxLocked(uint8_t rx, uint8_t flag) {
++    gSc.lastRx = rx;
++    gSc.lastFlag = flag;
++    if (flag & kTxWrFailFlag) ++gSc.txFailCount;
++    if (!(flag & kRxDoneFlag)) return true;
++
++    ++gSc.rxCount;
++    gSc.lastRxNs = nowNs();
++
++    // First frame filter (FIRST_FRAME = 0xA8, ignore up to 6 noise frames)
++    if (!gSc.startValidFrame) {
++        if (rx == 0xa8u) {
++            gSc.startValidFrame = true;
++        } else if (gSc.rxCount <= 6u) {
++            return true;
++        } else {
++            return false;
++        }
++    }
++
++    // Parse 3-bit frame head + 4-bit adapter command (oplus_voocphy_get_mesg_from_adapter)
++    uint8_t head = (rx & 0xe0u) >> 5;
++    uint8_t moveHead = (rx & 0x70u) >> 4;
++    if (head == kVooc2Head && moveHead == kVooc3Head) moveHead = 0;
++
++    gSc.voocMoveHead = false;
++    if (head == kSvoocHead || moveHead == kSvoocHead) {
++        if (head != kSvoocHead) gSc.voocMoveHead = true;
++        gSc.voocHead = kSvoocInvertHead;
++        gSc.adapterType = 3; // ADAPTER_SVOOC
++    } else if (head == kVooc3Head || moveHead == kVooc3Head) {
++        if (head != kVooc3Head) gSc.voocMoveHead = true;
++        gSc.voocHead = kVooc3InvertHead;
++        gSc.adapterType = 2; // ADAPTER_VOOC30
++    } else if (head == kVooc2Head || moveHead == kVooc2Head) {
++        if (moveHead == kVooc2Head) gSc.voocMoveHead = true;
++        if (gSc.adapterModelDetectCnt > 0) {
++            --gSc.adapterModelDetectCnt;
++            // Keep current voocHead (SVOOC_INVERT_HEAD initially) so SVOOC adapter upgrades to SVOOC_HEAD
++        } else if (!gSc.askVooc3Detect) {
++            gSc.askVooc3Detect = true;
++            gSc.adapterModelDetectCnt = 3;
++            gSc.fastchgAllow = false;
++            gSc.voocHead = kVooc3InvertHead;
++            gSc.adapterType = 2;
++        } else {
++            return false; // Old VOOC 2.0 adapter not supported on 2:1 charge pump
++        }
++    } else {
++        return false; // Unknown frame head
++    }
++
++    const uint8_t mesg = gSc.voocMoveHead ? static_cast<uint8_t>(rx & 0x0fu)
++                                          : static_cast<uint8_t>((rx & 0x1eu) >> 1);
++
++    uint8_t tx0 = 0, tx1 = 0;
++    writeMesgMask(0x07u, tx0, gSc.voocHead);
++
++    if (gSc.askCmd != kCmdCheckCommuProc &&
++        gSc.askCmd != kCmdAskBattSysProc &&
++        gSc.askCmd != kCmdTellModelProc) {
++        gSc.askCmd = mesg;
++    }
++
++    switch (gSc.askCmd) {
++    case kCmdAskFastchgOrnot: {
++        // NO_VOOC2_CIRCUIT_R_L_DEF = (1<<1)|(1<<2) = 0x06, R_H = 0x00
++        const uint8_t circuitL = (gSc.adapterType == 2) ? 0x0cu : 0x06u;
++        writeMesgMask(0xf8u, tx0, static_cast<uint8_t>(circuitL | (gSc.fastchgAllow ? 1u : 0u)));
++        writeMesgMask(0x03u, tx1, 0x00u);
++        gSc.adapterRandStart = true;
++        break;
++    }
++    case kCmdIdentification: {
++        if (gSc.askCheckCnt > 0 && gSc.adapterRandStart) {
++            --gSc.askCheckCnt;
++            gSc.checkCommuCnt = 6;
++            const uint64_t r = nowNs() ^ (static_cast<uint64_t>(gSc.rxCount) * 0x9e3779b9ULL);
++            gSc.randL = static_cast<uint8_t>(r & 0x7fu);
++            gSc.randH = static_cast<uint8_t>((r >> 8) & 0x7fu);
++            gSc.codeIdLocal = static_cast<uint16_t>((static_cast<uint16_t>(gSc.randH) << 9) |
++                                                    (static_cast<uint16_t>(gSc.randL) << 1));
++            const uint8_t l0 = static_cast<uint8_t>(
++                (((gSc.randL >> 6) & 1u) << 0) |
++                (((gSc.randL >> 4) & 1u) << 1) |
++                (((gSc.randH >> 6) & 1u) << 2) |
++                ((gSc.randL & 1u) << 3) |
++                ((gSc.randH & 1u) << 4));
++            const uint8_t h0 = static_cast<uint8_t>(
++                (((gSc.randH >> 4) & 1u) << 0) |
++                (((gSc.randL >> 2) & 1u) << 1));
++            writeMesgMask(0xf8u, tx0, l0);
++            writeMesgMask(0x03u, tx1, h0);
++            gSc.codeIdTempL = static_cast<uint8_t>(
++                ((gSc.randL >> 3) & 1u) |
++                (((gSc.randH >> 5) & 1u) << 1) |
++                (((gSc.randL >> 5) & 1u) << 2) |
++                (((gSc.randH >> 1) & 1u) << 3) |
++                (((gSc.randH >> 2) & 1u) << 4));
++            gSc.codeIdTempH = static_cast<uint8_t>(
++                ((gSc.randL >> 1) & 1u) |
++                (((gSc.randH >> 3) & 1u) << 1));
++            gSc.askCmd = kCmdCheckCommuProc;
++        }
++        break;
++    }
++    case kCmdCheckCommuProc: {
++        --gSc.checkCommuCnt;
++        if (gSc.checkCommuCnt == 5) {
++            writeMesgMask(0xf8u, tx0, gSc.codeIdTempL);
++            writeMesgMask(0x03u, tx1, gSc.codeIdTempH);
++        } else if (gSc.checkCommuCnt == 4) {
++            gSc.codeIdFar = static_cast<uint16_t>(mesg) << 12;
++            writeMesgMask(0x20u, tx0, 1u);
++        } else if (gSc.checkCommuCnt == 3) {
++            gSc.codeIdFar |= static_cast<uint16_t>(mesg) << 8;
++            writeMesgMask(0x20u, tx0, 1u);
++        } else if (gSc.checkCommuCnt == 2) {
++            gSc.codeIdFar |= static_cast<uint16_t>(mesg) << 4;
++            writeMesgMask(0x20u, tx0, 1u);
++        } else if (gSc.checkCommuCnt == 1) {
++            gSc.codeIdFar = static_cast<uint16_t>((gSc.codeIdFar | mesg) & 0xfefeu);
++            gSc.adapterCheckOk = (gSc.codeIdFar == gSc.codeIdLocal);
++            writeMesgMask(0x20u, tx0, 1u);
++            gSc.askCmd = kCmdUnknown;
++        } else {
++            gSc.askCmd = kCmdUnknown;
++        }
++        break;
++    }
++    case kCmdTellModel: {
++        gSc.modelCnt = 3;
++        gSc.askCmd = kCmdTellModelProc;
++        writeMesgMask(0x10u, tx0, 1u); // bit4
++        writeMesgMask(0x40u, tx0, 1u); // bit6
++        break;
++    }
++    case kCmdTellModelProc: {
++        --gSc.modelCnt;
++        if (gSc.modelCnt == 2) {
++            gSc.adapterModelVer = static_cast<uint8_t>(mesg << 4);
++            writeMesgMask(0x20u, tx0, 1u);
++        } else if (gSc.modelCnt == 1) {
++            gSc.adapterModelVer = static_cast<uint8_t>((gSc.adapterModelVer | mesg) & 0x7fu);
++            writeMesgMask(0x20u, tx0, 1u);
++            gSc.askCmd = kCmdUnknown;
++        } else {
++            gSc.askCmd = kCmdUnknown;
++        }
++        break;
++    }
++    case kCmdAskBatModel: {
++        gSc.askBattSys = 7;
++        gSc.askCmd = kCmdAskBattSysProc;
++        writeMesgMask(0x78u, tx0, 0x0cu); // BATT_SYS_VOL_CUR_PAIR
++        break;
++    }
++    case kCmdAskBattSysProc: {
++        --gSc.askBattSys;
++        if (gSc.askBattSys >= 1 && gSc.askBattSys <= 6) {
++            const uint8_t *row = kSvoocBattSysCurve[gSc.askBattSys - 1];
++            const uint8_t l = static_cast<uint8_t>(
++                (row[0] << 0) | (row[1] << 1) | (row[2] << 2) | (row[3] << 3) | (row[4] << 4));
++            const uint8_t h = static_cast<uint8_t>((row[5] << 0) | (row[6] << 1));
++            writeMesgMask(0xf8u, tx0, l);
++            writeMesgMask(0x03u, tx1, h);
++            if (gSc.askBattSys == 1) {
++                gSc.fastchgAllow = true;
++                gSc.askBatModelFinished = true;
++                gSc.askCmd = kCmdUnknown;
++            }
++        } else {
++            gSc.askCmd = kCmdUnknown;
++        }
++        break;
++    }
++    case kCmdIsVbusOk: {
++        updateAdcLocked();
++        const int32_t vbatt = gSc.battVbattMv > 2500 ? gSc.battVbattMv : gSc.cpVbatMv;
++        const int32_t diff = (gSc.adapterType == 3) ? (gSc.cpVbusMv - vbatt * 2) : (gSc.cpVbusMv - vbatt);
++        if (diff < kVbusDiffLowMv) {
++            gSc.vbusStatus = 3; // LOW -> raise VBUS
++            writeMesgMask(0x20u, tx0, 1u); // bit5
++        } else if (diff > kVbusDiffHighMv) {
++            gSc.vbusStatus = 2; // HIGH -> lower VBUS
++            writeMesgMask(0x10u, tx0, 1u); // bit4
++        } else {
++            gSc.vbusStatus = 1; // NORMAL -> enable 2:1 charge pump!
++            writeMesgMask(0x10u, tx0, 1u); // bit4
++            writeMesgMask(0x20u, tx0, 1u); // bit5
++            writeMesgMask(0x08u, tx0, 0u); // bit3
++            setMasterCpLocked(true);
++            gSc.svState = kSvoocCharging;
++        }
++        break;
++    }
++    case kCmdAskCurrentLevel: {
++        gSc.curExpect100 = computeTargetCurrent100Locked();
++        const uint8_t c = gSc.curExpect100;
++        writeMesgMask(0x08u, tx0, (c >> 6) & 1u);
++        writeMesgMask(0x10u, tx0, (c >> 5) & 1u);
++        writeMesgMask(0x20u, tx0, (c >> 4) & 1u);
++        writeMesgMask(0x40u, tx0, (c >> 3) & 1u);
++        writeMesgMask(0x80u, tx0, (c >> 2) & 1u);
++        writeMesgMask(0x01u, tx1, (c >> 1) & 1u);
++        writeMesgMask(0x02u, tx1, (c >> 0) & 1u);
++        gSc.lastSentCur100 = c;
++        gSc.needChangeCur = 0;
++        break;
++    }
++    case kCmdGetBattVol: {
++        const uint8_t wantCur = computeTargetCurrent100Locked();
++        if (wantCur != gSc.lastSentCur100 && gSc.lastSentCur100 != 0) {
++            gSc.needChangeCur = 1;
++        }
++        if (gSc.needChangeCur) {
++            // Signal adapter to send ASK_CURRENT_LEVEL next (0x1f / 0x03)
++            writeMesgMask(0xf8u, tx0, 0x1fu);
++            writeMesgMask(0x03u, tx1, 0x03u);
++        } else {
++            updateAdcLocked();
++            const int32_t totalIbus = gSc.cpMasterIbusMa + gSc.cpSlaveIbusMa;
++            int32_t vbatt1 = gSc.battVbattMv;
++            if (gSc.adapterType == 3 && gSc.cpVbusMv > 6000) {
++                vbatt1 = (gSc.cpVbusMv / 2) - (gSc.cpVsysMv - gSc.battVbattMv) / 4 - (totalIbus * 75) / 1000;
++            }
++            uint32_t code = (vbatt1 <= 3404) ? 0u : static_cast<uint32_t>((vbatt1 - 3404) / 10);
++            if (code > 120u) code = 120u;
++            const uint8_t l = static_cast<uint8_t>(
++                (((code >> 6) & 1u) << 0) |
++                (((code >> 5) & 1u) << 1) |
++                (((code >> 4) & 1u) << 2) |
++                (((code >> 3) & 1u) << 3) |
++                (((code >> 2) & 1u) << 4));
++            const uint8_t h = static_cast<uint8_t>(
++                (((code >> 1) & 1u) << 0) |
++                (((code >> 0) & 1u) << 1));
++            writeMesgMask(0xf8u, tx0, l);
++            writeMesgMask(0x03u, tx1, h);
++
++            // Dual-CP load-sharing hysteresis (OPD2404 FDT: enable >= 1400 mA, disable < 1100 mA)
++            if (gSc.present[1] && gSc.masterCpOn) {
++                if (!gSc.slaveCpOn && totalIbus >= kSlaveEnableThrMa && gSc.curExpect100 >= 25u) {
++                    setSlaveCpLocked(true);
++                } else if (gSc.slaveCpOn && totalIbus < kSlaveDisableThrMa) {
++                    setSlaveCpLocked(false);
++                }
++            }
++        }
++        break;
++    }
++    case kCmdTellUsbBad:
++        stopSvoocLocked(kExitUsbBad);
++        return false;
++    default:
++        break;
++    }
++
++    // Bit-reverse 10-bit TX frame and write to REG_2C/2D (val = (tx0 << 8) | tx1)
++    convertTx10Bits(tx0, tx1, gSc.voocMoveHead);
++    const uint16_t txWord = static_cast<uint16_t>((static_cast<uint16_t>(tx0) << 8) | tx1);
++    if (!scWriteWord(0, 0x2cu, txWord)) return false;
++    ++gSc.txCount;
++
++    if (gSc.askCmd == kCmdGetBattVol) {
++        scWriteWord(0, 0x31u, txWord);
++    }
++
++    // Set IS_VBUS_OK predata right after ASK_BAT_MODEL finishes
++    if (gSc.askBatModelFinished) {
++        gSc.askBatModelFinished = false;
++        scWriteWord(0, 0x31u, (gSc.adapterType == 3) ? kPredataSvooc : kPredataVooc30);
++    }
++
++    gSc.preAskCmd = gSc.askCmd;
++    return true;
++}
++
++void svoocWorker(void *, wait_result_t) {
++    IOLockLock(gSc.lock);
++    for (;;) {
++        while (!gSc.wantActive && gSc.svState == kSvoocIdle) {
++            IOLockSleep(gSc.lock, &gSc.wantActive, THREAD_UNINT);
++        }
++
++        if (!gSc.wantActive) {
++            if (gSc.svState != kSvoocIdle) stopSvoocLocked(kExitDisabled);
++            continue;
++        }
++
++        if (gSc.svState == kSvoocIdle) {
++            if (!startSvoocHardwareLocked()) continue;
++        }
++
++        // Safety checks every iteration
++        if (!gSc.battOnline) {
++            stopSvoocLocked(kExitUnplug);
++            continue;
++        }
++        if (__atomic_load_n(&gSvoocEnable, __ATOMIC_ACQUIRE) == 0) {
++            stopSvoocLocked(kExitDisabled);
++            continue;
++        }
++        if (gSc.battTempCc < kMinTempCutCc || gSc.battTempCc >= kMaxTempCutCc) {
++            stopSvoocLocked(kExitTemp);
++            continue;
++        }
++        if (gSc.battVbattMv >= kMaxVbatCutMv || gSc.battSocPct >= 95) {
++            stopSvoocLocked(kExitFull);
++            continue;
++        }
++
++        const uint64_t now = nowNs();
++        // Handshake timeout (2.5s without entering Charging) or runtime comm timeout (3.5s)
++        if (gSc.svState == kSvoocHandshaking && (now - gSc.startNs) > 2500000000ULL) {
++            stopSvoocLocked(kExitHandshakeTimeout);
++            continue;
++        }
++        if (gSc.svState == kSvoocCharging && (now - gSc.lastRxNs) > 3500000000ULL) {
++            stopSvoocLocked(kExitCommTimeout);
++            continue;
++        }
++
++        // Check GPIO 59 active-low IRQ or periodic 30ms poll
++        if (irqAsserted() || (now - gSc.lastAdcNs) > 30000000ULL) {
++            uint16_t word = 0;
++            if (scReadWord(0, 0x2eu, word)) {
++                const uint8_t rx = static_cast<uint8_t>(word & 0xffu);
++                const uint8_t flg = static_cast<uint8_t>((word >> 8) & 0xffu);
++                if (flg & (kRxDoneFlag | kTxWrFailFlag)) {
++                    if (!handleVoocRxLocked(rx, flg)) {
++                        if (gSc.svState != kSvoocIdle) stopSvoocLocked(kExitHwFault);
++                        continue;
++                    }
++                }
++            }
++
++            // Periodic 250ms ADC + WDT kick + hardware fault check while charging
++            if (gSc.svState == kSvoocCharging && (now - gSc.lastAdcNs) > 250000000ULL) {
++                updateAdcLocked();
++                // Kick SC8547A 1000ms watchdog by rewriting REG_09
++                scWriteReg(0, 0x09u, 0x13u);
++                if (gSc.present[1] && gSc.slaveCpOn) scWriteReg(1, 0x09u, 0x03u);
++
++                if (gSc.cpVbusMv > kMaxVbusCutMv) {
++                    stopSvoocLocked(kExitVbusOvp);
++                    continue;
++                }
++                if ((gSc.cpMasterIbusMa + gSc.cpSlaveIbusMa) > kMaxIbusTotalCutMa) {
++                    stopSvoocLocked(kExitIbusOcp);
++                    continue;
++                }
++                // Check SC8547_REG_0F OVP/OCP fault bits (bits 7:3)
++                if (gSc.lastIntFlag & 0xf8u) {
++                    stopSvoocLocked(kExitHwFault);
++                    continue;
++                }
++            }
++        }
++
++        // Sleep 1ms during active handshake/charging so VOOCPHY replies stay <2ms without burning CPU
++        IOLockUnlock(gSc.lock);
++        IOSleep(1);
++        IOLockLock(gSc.lock);
++    }
++}
++
++void initLocked() {
+     if (gSc.initialized) return;
+     gSc.initialized = true;
+     gSc.stage = 1;
+@@ -227,10 +983,11 @@ void initLocked()
+     for (unsigned i = 0; i < 2; ++i) {
+         if (!setupBus(i)) continue;
+         uint8_t id = 0;
+-        // SC8547A device ID register is 0x31 (or 0x36 on SC8547D) — read 0x31 first.
+-        if (scReadReg(i, 0x31u, id)) {
++        // Official SC8547A device ID register is 0x36 (0x67 = SC8547A); fall back to 0x31 if needed
++        if (scReadReg(i, 0x36u, id) || scReadReg(i, 0x31u, id)) {
+             gSc.present[i] = true;
+             gSc.devId[i] = id;
++            gSc.is8547a[i] = (id == kSc8547aDevId);
+             refreshRegsLocked(i);
+             ++found;
+         }
+@@ -238,14 +995,20 @@ void initLocked()
+     if (!found) { gSc.stage = -3; return; }
+     gSc.ready = true;
+     gSc.stage = 4;
+-    // Apply safe PD/QC OVP unlock on boot (matches Android init + SETTING_REASON_PDQC).
+     applyPdqcLocked();
++
++    if (!gSc.threadStarted) {
++        thread_t th = nullptr;
++        if (kernel_thread_start(svoocWorker, nullptr, &th) == KERN_SUCCESS && th) {
++            thread_deallocate(th);
++            gSc.threadStarted = true;
++        }
++    }
+ }
+ 
+ } // namespace
+ 
+-extern "C" bool opd2404_sc8547_init(void)
+-{
++extern "C" bool opd2404_sc8547_init(void) {
+     if (!gSc.lock) {
+         IOLock *l = IOLockAlloc();
+         if (!l) return false;
+@@ -261,18 +1024,88 @@ extern "C" bool opd2404_sc8547_init(void)
+     return ok;
+ }
+ 
+-extern "C" bool opd2404_sc8547_set_pdqc_config(void)
+-{
++extern "C" bool opd2404_sc8547_set_pdqc_config(void) {
+     if (!gSc.lock && !opd2404_sc8547_init()) return false;
+     IOLockLock(gSc.lock);
+     if (!gSc.initialized) initLocked();
+-    const bool ok = gSc.ready ? applyPdqcLocked() : false;
++    const bool ok = (gSc.ready && gSc.svState == kSvoocIdle) ? applyPdqcLocked() : false;
+     IOLockUnlock(gSc.lock);
+     return ok;
+ }
+ 
+-extern "C" unsigned opd2404_sc8547_report(char *out, size_t room)
+-{
++extern "C" void opd2404_sc8547_update_batt(bool online, int32_t vbattMv, int32_t tempCc, int32_t socPct) {
++    if (!gSc.lock) return;
++    IOLockLock(gSc.lock);
++    gSc.battOnline = online;
++    if (vbattMv > 2000) gSc.battVbattMv = vbattMv;
++    gSc.battTempCc = tempCc;
++    gSc.battSocPct = socPct;
++    if (!online && (gSc.wantActive || gSc.svState != kSvoocIdle)) {
++        gSc.wantActive = false;
++        IOLockWakeup(gSc.lock, &gSc.wantActive, false);
++    }
++    IOLockUnlock(gSc.lock);
++}
++
++extern "C" bool opd2404_sc8547_start_svooc(void) {
++    if (__atomic_load_n(&gSvoocEnable, __ATOMIC_ACQUIRE) == 0) return false;
++    if (!gSc.lock && !opd2404_sc8547_init()) return false;
++    IOLockLock(gSc.lock);
++    if (!gSc.ready || !gSc.threadStarted || !gSc.present[0]) {
++        IOLockUnlock(gSc.lock);
++        return false;
++    }
++    if (gSc.svState == kSvoocIdle) {
++        gSc.wantActive = true;
++        IOLockWakeup(gSc.lock, &gSc.wantActive, false);
++    }
++    IOLockUnlock(gSc.lock);
++    return true;
++}
++
++extern "C" void opd2404_sc8547_stop_svooc(void) {
++    if (!gSc.lock) return;
++    IOLockLock(gSc.lock);
++    if (gSc.wantActive || gSc.svState != kSvoocIdle) {
++        gSc.wantActive = false;
++        IOLockWakeup(gSc.lock, &gSc.wantActive, false);
++    }
++    IOLockUnlock(gSc.lock);
++}
++
++// Returns: 0 = idle, 1 = handshaking, 2 = charging active
++extern "C" int opd2404_sc8547_svooc_state(void) {
++    if (!gSc.lock) return 0;
++    IOLockLock(gSc.lock);
++    const int st = gSc.wantActive ? (gSc.svState == kSvoocCharging ? 2 : 1)
++                                  : static_cast<int>(gSc.svState);
++    IOLockUnlock(gSc.lock);
++    return st;
++}
++
++extern "C" int opd2404_svooc_get_enable(void) {
++    return __atomic_load_n(&gSvoocEnable, __ATOMIC_ACQUIRE);
++}
++
++extern "C" int opd2404_svooc_set_enable(int en) {
++    const int v = en ? 1 : 0;
++    __atomic_store_n(&gSvoocEnable, v, __ATOMIC_RELEASE);
++    if (!v) opd2404_sc8547_stop_svooc();
++    return 0;
++}
++
++extern "C" int opd2404_svooc_get_max_ma(void) {
++    return __atomic_load_n(&gSvoocMaxMa, __ATOMIC_ACQUIRE);
++}
++
++extern "C" int opd2404_svooc_set_max_ma(int ma) {
++    if (ma < 1500) ma = 1500;
++    if (ma > 6100) ma = 6100;
++    __atomic_store_n(&gSvoocMaxMa, ma, __ATOMIC_RELEASE);
++    return 0;
++}
++
++extern "C" unsigned opd2404_sc8547_report(char *out, size_t room) {
+     if (!out || !room) return 0;
+     if (!gSc.lock) {
+         const int n = snprintf(out, room, "sc8547=uninit");
+@@ -280,11 +1113,19 @@ extern "C" unsigned opd2404_sc8547_report(char *out, size_t room)
+     }
+     IOLockLock(gSc.lock);
+     const int n = snprintf(out, room,
+-        "sc8547: st=%d m=%u(id=0x%02x,r04=0x%02x,r07=0x%02x,r2b=0x%02x) "
+-        "s=%u(id=0x%02x,r04=0x%02x,r07=0x%02x,r2b=0x%02x) pdqc=%u fail=%u",
++        "sc8547: st=%d m=%u(id=0x%02x,a=%u,cp=%u) s=%u(id=0x%02x,a=%u,cp=%u) "
++        "sv=%u(en=%d,max=%d,att=%u,exit=%u,mod=0x%02x,rx=%u,tx=%u,tf=%u,lrx=0x%02x,lfg=0x%02x,vbus=%d,im=%d,is=%d,c=%u) "
++        "pdqc=%u fail=%u",
+         gSc.stage,
+-        gSc.present[0] ? 1u : 0u, gSc.devId[0], gSc.reg04[0], gSc.reg07[0], gSc.reg2b[0],
+-        gSc.present[1] ? 1u : 0u, gSc.devId[1], gSc.reg04[1], gSc.reg07[1], gSc.reg2b[1],
++        gSc.present[0] ? 1u : 0u, gSc.devId[0], gSc.is8547a[0] ? 1u : 0u, gSc.masterCpOn ? 1u : 0u,
++        gSc.present[1] ? 1u : 0u, gSc.devId[1], gSc.is8547a[1] ? 1u : 0u, gSc.slaveCpOn ? 1u : 0u,
++        static_cast<unsigned>(gSc.svState),
++        __atomic_load_n(&gSvoocEnable, __ATOMIC_RELAXED),
++        __atomic_load_n(&gSvoocMaxMa, __ATOMIC_RELAXED),
++        gSc.svAttempts, static_cast<unsigned>(gSc.lastExit), gSc.adapterModelVer,
++        gSc.rxCount, gSc.txCount, gSc.txFailCount, gSc.lastRx, gSc.lastFlag,
++        gSc.cpVbusMv, gSc.cpMasterIbusMa, gSc.cpSlaveIbusMa,
++        static_cast<unsigned>(gSc.curExpect100) * 100u,
+         gSc.pdqcCalls, gSc.i2cFail);
+     IOLockUnlock(gSc.lock);
+     return n > 0 && static_cast<size_t>(n) < room ? static_cast<unsigned>(n) : 0;

@@ -1,0 +1,73 @@
+diff --git a/package/PadPogoUart.inc b/package/PadPogoUart.inc
+index 42d1a3f..534fc34 100644
+--- a/package/PadPogoUart.inc
++++ b/package/PadPogoUart.inc
+@@ -372,6 +372,7 @@ static void pogoServe(IOService *provider, void *se, void *dir, void *wake, void
+     bool held = false;
+     bool backAsEsc = false;
+     bool coverLcdAsleep = false;
++    unsigned sleepDetachHigh = 0;
+     uint8_t lastKeys[8]{};
+     auto submitMergedKeys = [&](IOService *kb) -> bool {
+         uint8_t merged[8];
+@@ -440,6 +441,8 @@ static void pogoServe(IOService *provider, void *se, void *dir, void *wake, void
+                     OSSafeReleaseNULL(keyboard);
+                     opd2404_cover_wired_state(false);
+                     held = false;
++                    coverLcdAsleep = false;
++                    sleepDetachHigh = 0;
+                     haveBattLevel = false;
+                     lastBattMa = -1;
+                     lastBattTx = 0;
+@@ -637,11 +640,30 @@ static void pogoServe(IOService *provider, void *se, void *dir, void *wake, void
+         if (keyboard) {
+             const bool wantCoverSleep = opd2404_gop_asleep && opd2404_gop_asleep();
+             if (wantCoverSleep != coverLcdAsleep && now - lastTx >= timerHz / 4) {
+-                if (wantCoverSleep) pogoSleepCover(keyboard);
+-                else pogoWakeCover(keyboard);
++                if (wantCoverSleep) {
++                    pogoSleepCover(keyboard);
++                } else {
++                    pogoWakeCover(keyboard);
++                    attempts = 0;
++                    lastFrame = now;
++                }
+                 coverLcdAsleep = wantCoverSleep;
++                sleepDetachHigh = 0;
+                 lastTx = now;
+             }
++            // While the display is asleep and the cover was commanded to sleep,
++            // it stops emitting periodic 0x2f heartbeats. Keep the wired HID
++            // service alive as long as the physical detect pin stays active-low
++            // so we don't enter a 3-second power-cycle loop and trigger false
++            // BLE failovers.
++            if (coverLcdAsleep) {
++                if (!detect) {
++                    sleepDetachHigh = 0;
++                    lastFrame = now;
++                } else if (sleepDetachHigh < 10) {
++                    ++sleepDetachHigh;
++                }
++            }
+             // Poll cover battery level (0x08) and charge current (0x09) periodically
+             // once awake handshake finishes and no active touch burst is in progress.
+             const uint64_t pollInterval = lastBattTx ? 30 * timerHz : 3 * timerHz;
+@@ -656,7 +678,8 @@ static void pogoServe(IOService *provider, void *se, void *dir, void *wake, void
+             POGO_SET(clients, opd2404_hid_clients(keyboard));
+             lastClients = now;
+         }
+-        if (now-lastFrame >= 3*timerHz) {
++        const bool detachedWhileAsleep = keyboard && coverLcdAsleep && sleepDetachHigh >= 3;
++        if (detachedWhileAsleep || now-lastFrame >= 3*timerHz) {
+             if (keyboard) {
+                 opd2404_pogo_close(keyboard);
+                 const uint8_t released[8]{};
+@@ -682,6 +705,8 @@ static void pogoServe(IOService *provider, void *se, void *dir, void *wake, void
+                 OSSafeReleaseNULL(keyboard);
+                 opd2404_cover_wired_state(false);
+                 held = false;
++                coverLcdAsleep = false;
++                sleepDetachHigh = 0;
+                 haveBattLevel = false;
+                 lastBattMa = -1;
+                 lastBattTx = 0;

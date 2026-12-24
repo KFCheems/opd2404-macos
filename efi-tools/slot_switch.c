@@ -394,10 +394,15 @@ static int do_switch_slot_a(void) {
                 if (!wstr_prefix_eq(ents[i].PartitionName, ents[j].PartitionName, len_a - 2))
                     continue;
 
-                /* Swap TypeGUID if Slot A currently holds an inactive-slot TypeGUID */
+                /* Swap TypeGUID whenever Slot B is active (bit 50 = 0x0004) or Slot A holds a known inactive GUID.
+                 * This covers both standard INACTIVE_SLOT_GUID pairs AND pairs with dedicated inactive GUIDs
+                 * (uefi_a/b, engineering_cdt_a/b, xbl_ramdump_a/b, cpucp_dtb_a/b, pvmfw_a/b). */
+                uint64_t pre_hi_a = (ents[i].Attributes >> 48) & 0xFFFFULL;
+                uint64_t pre_hi_b = (ents[j].Attributes >> 48) & 0xFFFFULL;
+                int slot_b_active = ((pre_hi_b & 0x0004ULL) != 0 && (pre_hi_a & 0x0004ULL) == 0);
                 int a_inactive = guid_eq(ents[i].TypeGUID, kInactiveSlotGuid) || guid_eq(ents[i].TypeGUID, kInactiveVbmetaGuid);
                 int b_inactive = guid_eq(ents[j].TypeGUID, kInactiveSlotGuid) || guid_eq(ents[j].TypeGUID, kInactiveVbmetaGuid);
-                if (a_inactive && !b_inactive) {
+                if ((slot_b_active || (a_inactive && !b_inactive)) && !guid_eq(ents[i].TypeGUID, ents[j].TypeGUID)) {
                     swap_guid(ents[i].TypeGUID, ents[j].TypeGUID);
                     dirty = 1;
                 }

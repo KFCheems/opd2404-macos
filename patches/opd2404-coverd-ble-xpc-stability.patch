@@ -1,0 +1,228 @@
+diff --git a/package/coverd/coverd_bt.m b/package/coverd/coverd_bt.m
+index 4535280..37990f5 100644
+--- a/package/coverd/coverd_bt.m
++++ b/package/coverd/coverd_bt.m
+@@ -190,6 +190,7 @@ void coverd_bt_set_hid_callback(coverd_bt_hid_cb cb) {
+ @property (nonatomic, assign) uint32_t rxPackets;
+ @property (nonatomic, assign) uint32_t connectCount;
+ @property (nonatomic, assign) NSTimeInterval lastConnectAttempt;
++@property (nonatomic, assign) NSTimeInterval lastPairedCheck;
+ @property (nonatomic, copy) NSString *targetHint;
+ @property (nonatomic, copy) NSString *lastEvent;
+ @end
+@@ -1049,6 +1050,23 @@ void coverd_bt_query(const char *cover_mac, CoverNativeBtStatus *out) {
+         out->battery_percent = -1;
+         snprintf(out->state, sizeof(out->state), "native_idle");
+         if (!g_daemon_cb) coverd_bt_init();
++        __block bool fast_active = false;
++        dispatch_sync(g_daemon_queue, ^{
++            out->bt_powered_on = (g_daemon_cb.state == CBManagerStatePoweredOn);
++            if (g_daemon_cb.connected && g_daemon_cb.hidSubscribedCount > 0) {
++                out->connected = true;
++                out->paired = g_daemon_cb.paired ? true : false;
++                out->hid_ready = true;
++                if (g_daemon_cb.batteryLevel >= 0) out->battery_percent = g_daemon_cb.batteryLevel;
++                out->rx_packets = g_daemon_cb.rxPackets;
++                out->connect_count = g_daemon_cb.connectCount;
++                fast_active = true;
++            }
++        });
++        if (fast_active) {
++            snprintf(out->state, sizeof(out->state), "native_hid_active");
++            return;
++        }
+         IOBluetoothDevice *dev = find_iobt_cover(cover_mac);
+         NSUUID *knownUid = nil;
+         if (dev) {
+@@ -1066,15 +1084,22 @@ void coverd_bt_query(const char *cover_mac, CoverNativeBtStatus *out) {
+                 if (g_daemon_cb.paired) out->paired = true;
+                 if (g_daemon_cb.hidSubscribedCount > 0) out->hid_ready = true;
+                 if (g_daemon_cb.batteryLevel >= 0) out->battery_percent = g_daemon_cb.batteryLevel;
++            } else if (g_daemon_cb.paired) {
++                out->paired = true;
+             }
+             out->rx_packets = g_daemon_cb.rxPackets;
+             out->connect_count = g_daemon_cb.connectCount;
+             if (out->bt_powered_on) {
+-                for (CBPeer *peer in cb_agent_paired_peers(g_daemon_cb.pairingAgent)) {
+-                    NSString *nm = [peer respondsToSelector:@selector(name)] ? [(id)peer name] : nil;
+-                    if (is_cover_name(nm) || (knownUid && [peer.identifier isEqual:knownUid])) {
+-                        out->paired = true;
+-                        break;
++                NSTimeInterval now = [NSDate timeIntervalSinceReferenceDate];
++                if (!out->paired && (!g_daemon_cb.paired || (now - g_daemon_cb.lastPairedCheck >= 30.0))) {
++                    g_daemon_cb.lastPairedCheck = now;
++                    for (CBPeer *peer in cb_agent_paired_peers(g_daemon_cb.pairingAgent)) {
++                        NSString *nm = [peer respondsToSelector:@selector(name)] ? [(id)peer name] : nil;
++                        if (is_cover_name(nm) || (knownUid && [peer.identifier isEqual:knownUid])) {
++                            out->paired = true;
++                            g_daemon_cb.paired = YES;
++                            break;
++                        }
+                     }
+                 }
+                 NSArray<CBPeripheral *> *hid =
+@@ -1082,8 +1107,10 @@ void coverd_bt_query(const char *cover_mac, CoverNativeBtStatus *out) {
+                 for (CBPeripheral *p in hid) {
+                     if (is_cover_name(p.name) || (knownUid && [p.identifier isEqual:knownUid])) {
+                         out->connected = true;
+-                        if (cb_agent_is_paired(g_daemon_cb.pairingAgent, p)) out->paired = true;
+-                        NSTimeInterval now = [NSDate timeIntervalSinceReferenceDate];
++                        if (cb_agent_is_paired(g_daemon_cb.pairingAgent, p)) {
++                            out->paired = true;
++                            g_daemon_cb.paired = YES;
++                        }
+                         if (g_daemon_cb.connectToCover && !g_daemon_cb.connected &&
+                             (now - g_daemon_cb.lastConnectAttempt >= 2.0)) {
+                             fprintf(stderr, "coverd_bt: attaching already-connected cover uuid=%s\n",
+@@ -1177,31 +1204,47 @@ void coverd_bt_on_detached(const char *cover_mac, CoverNativeBtStatus *out) {
+                 // initiated connectPeripheral: on the retrieved HID peripheral.
+                 return;
+             }
+-            // Direct connect to known paired cover UUID (works for directed adv and unnamed cached peers)
+-            if (knownUid && (!g_daemon_cb.activePeripheral || (now - g_daemon_cb.lastConnectAttempt >= 6.0))) {
++            // Direct connect to known paired cover UUID via Filter Accept List.
++            // CoreBluetooth connectPeripheral: stays armed across sleep/wake without
++            // timing out, so NEVER re-issue connectPeripheral: while state==Connecting
++            // (which spams bluetoothd) and don't run continuous active scans when a
++            // paired UUID is already armed.
++            if (knownUid) {
+                 NSArray<CBPeripheral *> *known = [g_daemon_cb.central retrievePeripheralsWithIdentifiers:@[knownUid]];
+                 if (known.count > 0) {
+                     CBPeripheral *p = known[0];
+-                    fprintf(stderr, "coverd_bt: direct connect known uuid=%s state=%ld\n",
+-                            [knownUid.UUIDString UTF8String], (long)p.state);
+-                    fflush(stderr);
+-                    g_daemon_cb.activePeripheral = p;
+-                    p.delegate = g_daemon_cb;
+-                    g_daemon_cb.lastConnectAttempt = now;
+-                    [g_daemon_cb.central connectPeripheral:p options:nil];
++                    if (p.state == CBPeripheralStateConnecting) {
++                        g_daemon_cb.activePeripheral = p;
++                        p.delegate = g_daemon_cb;
++                        if (g_daemon_cb.isScanning) {
++                            [g_daemon_cb.central stopScan];
++                            g_daemon_cb.isScanning = NO;
++                        }
++                    } else if (p.state == CBPeripheralStateDisconnected &&
++                               (!g_daemon_cb.activePeripheral || (now - g_daemon_cb.lastConnectAttempt >= 15.0))) {
++                        fprintf(stderr, "coverd_bt: direct connect known uuid=%s state=%ld\n",
++                                [knownUid.UUIDString UTF8String], (long)p.state);
++                        fflush(stderr);
++                        if (g_daemon_cb.isScanning) {
++                            [g_daemon_cb.central stopScan];
++                            g_daemon_cb.isScanning = NO;
++                        }
++                        g_daemon_cb.activePeripheral = p;
++                        p.delegate = g_daemon_cb;
++                        g_daemon_cb.lastConnectAttempt = now;
++                        [g_daemon_cb.central connectPeripheral:p options:nil];
++                    }
+                 }
+-            }
+-            // Also scan for HID (0x1812) peripherals when not already scanning or mid-connect
+-            if (!g_daemon_cb.isScanning &&
+-                (!g_daemon_cb.activePeripheral || (now - g_daemon_cb.lastConnectAttempt >= 2.0))) {
++            } else if (!g_daemon_cb.isScanning &&
++                       (!g_daemon_cb.activePeripheral || (now - g_daemon_cb.lastConnectAttempt >= 5.0))) {
++                // Only scan for HID (0x1812) peripherals when no paired UUID is known yet.
+                 g_daemon_cb.isScanning = YES;
+                 fprintf(stderr, "coverd_bt: start HID (1812) scan\n");
+                 fflush(stderr);
+                 [g_daemon_cb.central scanForPeripheralsWithServices:@[[CBUUID UUIDWithString:@"1812"]]
+-                                                            options:@{CBCentralManagerScanOptionAllowDuplicatesKey: @YES}];
++                                                            options:@{CBCentralManagerScanOptionAllowDuplicatesKey: @NO}];
+             }
+         });
+-        coverd_bt_query(cover_mac, out);
+         if (!out->connected) {
+             __block BOOL scanning = NO;
+             dispatch_sync(g_daemon_queue, ^{ scanning = g_daemon_cb.isScanning || (g_daemon_cb.activePeripheral != nil); });
+diff --git a/package/coverd/unixnu-coverd.c b/package/coverd/unixnu-coverd.c
+index 94b847b..390142e 100644
+--- a/package/coverd/unixnu-coverd.c
++++ b/package/coverd/unixnu-coverd.c
+@@ -1675,6 +1675,11 @@ int main(int argc, char **argv) {
+     double next_ble_try = 0.0;
+     double next_docked_pair = 0.0;
+     double next_wired_bt_check = 0.0;
++    double next_detached_bt_poll = 0.0;
++    int wired_bounce_count = 0;
++    CoverNativeBtStatus last_nst = {0};
++    last_nst.battery_percent = -1;
++    snprintf(last_nst.state, sizeof(last_nst.state), "native_idle");
+     bool needs_authentication = false, was_wired = false, initialized_wired = false;
+     bool force_bt_refresh = false;
+     const bool native_bt_uart = query_native_bt_uart_mode();
+@@ -1686,13 +1691,26 @@ int main(int argc, char **argv) {
+     while (!g_stop) {
+         WiredCoverInfo wi;
+         query_wired_cover(&wi);
+-        bool transition = (!initialized_wired || wi.wired_attached != was_wired);
++        // Debounce wireless->wired transitions for 3 consecutive polls (~1.5s)
++        // when an active BLE session is running so momentary Pogo pin bounces
++        // cannot tear down BLE with err=none.
++        bool effective_wired = wi.wired_attached;
++        if (initialized_wired && wi.wired_attached && !was_wired &&
++            __atomic_load_n(&g_native_kernel_attached, __ATOMIC_ACQUIRE)) {
++            if (++wired_bounce_count < 3) {
++                effective_wired = false;
++            }
++        } else {
++            wired_bounce_count = 0;
++        }
++        bool transition = (!initialized_wired || effective_wired != was_wired);
+         if (transition) {
+             initialized_wired = true;
+-            was_wired = wi.wired_attached;
++            was_wired = effective_wired;
++            wired_bounce_count = 0;
+             needs_authentication = false;
+-            next_docked_pair = next_ble_try = next_wired_bt_check = 0.0;
+-            if (native_bt_uart && !wi.wired_attached) coverd_bt_reset_backoff();
++            next_docked_pair = next_ble_try = next_wired_bt_check = next_detached_bt_poll = 0.0;
++            if (native_bt_uart && !effective_wired) coverd_bt_reset_backoff();
+         }
+ 
+         if (wi.has_addr && (!have_addr || memcmp(cover_addr, wi.addr_le, 6) != 0)) {
+@@ -1712,7 +1730,7 @@ int main(int argc, char **argv) {
+ 
+         if (have_addr) format_mac_le(cover_addr, st.serial);
+ 
+-        if (wi.wired_attached) {
++        if (effective_wired) {
+             /* Wired pogo mode owns the keyboard; release any wireless link cleanly. */
+             if (__atomic_load_n(&g_native_kernel_attached, __ATOMIC_ACQUIRE)) {
+                 __atomic_store_n(&g_native_kernel_attached, false, __ATOMIC_RELEASE);
+@@ -1735,7 +1753,7 @@ int main(int argc, char **argv) {
+                     coverd_bt_query(st.serial, &nst);
+                 }
+                 st.bonded = nst.paired;
+-                next_wired_bt_check = now_mono() + 15.0;
++                next_wired_bt_check = now_mono() + 60.0;
+             }
+             bool chg = (wi.charge_state == 1 || wi.charge_ma > 0);
+             const char *ser = wi.serial[0] ? wi.serial : st.serial;
+@@ -1769,13 +1787,17 @@ int main(int argc, char **argv) {
+         if (native_bt_uart) {
+             /* Native macOS bluetoothd owns /dev/cu.BLTH; coordinate dual-mode over CoreBluetooth/IOBluetooth. */
+             if (ble.fd >= 0 || ble.kernel_attached) ble_close(&ble);
++            bool do_detached_poll = (transition || force_bt_refresh || now_mono() >= next_detached_bt_poll);
+             force_bt_refresh = false;
+-            CoverNativeBtStatus nst;
+-            if (have_addr) {
+-                coverd_bt_on_detached(st.serial, &nst);
+-            } else {
+-                coverd_bt_query(NULL, &nst);
++            if (do_detached_poll) {
++                if (have_addr) {
++                    coverd_bt_on_detached(st.serial, &last_nst);
++                } else {
++                    coverd_bt_query(NULL, &last_nst);
++                }
++                next_detached_bt_poll = now_mono() + ((last_nst.connected && last_nst.hid_ready) ? 2.0 : 3.0);
+             }
++            CoverNativeBtStatus nst = last_nst;
+             if (nst.connected) {
+                 if (nst.paired && have_addr &&
+                     !__atomic_load_n(&g_native_kernel_attached, __ATOMIC_ACQUIRE)) {

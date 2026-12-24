@@ -16,3 +16,11 @@
 out/
 build/
 .DS_Store
+
+# Compiled host/target helper binaries
+tools/gemini-sni-bridge
+tools/OPD2404Control
+tools/opd2404-lid-powerd
+tools/OPD2404Voice
+tools/pad-flash
+tools/pad-reboot

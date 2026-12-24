@@ -186,3 +186,34 @@ fastboot reboot
 
 1. 在 `ShengUfs` 驱动中仅额外安全暴露 `sda15`（`unixnu-boot` EFI 分区）给 macOS（保持 `sda1..sda14` 与启动 LUN 严格隔离），配合 Wi-Fi + SSH 实现 **macOS 原地热更新内核、ADT 与 `unixnu.toml`**。
 2. 完成剩余外设上层实机验收：6 扬声器 AudioReach 外放与麦克风、前后双摄调用、USB-C DP 副屏输出、磁吸手写笔，以及键盘拆离后的蓝牙分离模式触控板支持。
+
+---
+
+## 2026-12-23 ~ 2026-12-24 稳定性、电源与自动化升级
+
+### 新增补丁 (`patches/`)
+
+| 补丁文件 | 作用 |
+| --- | --- |
+| `opd2404-a750-slab-2g.patch` | 将 Adreno 750v2 默认 GPU Slab Pool 提升至 **2048 MiB**（`kDefaultSlabs = 1024`） |
+| `opd2404-perf-input-boost.patch` | 新增 `hw.opd2404_perf_mode`（`0=eco / 1=balanced / 2=turbo`）、触控与 Pogo 无锁输入升频与平滑温控曲线 |
+| `opd2404-sdam2-fastboot-reboot.patch` | PMK8550 SDAM2（`sdam@7100`, `restart@48`）重启原因驱动，支持 `hw.opd2404_reboot_mode`（`0=normal, 1=recovery, 2=fastboot, 12=fastboot_warm`） |
+| `opd2404-charging-svooc-bypass-sysctls.patch` | 双 SC8547A SuperVOOC v2 握手（95% SOC / 4.42V / 5°C–45°C 保护）与旁路充电控制（`hw.opd2404_bypass_mode` / `limit` / `active`，5% 滞回保护、20% 安全底线、`FCC=0` 保留 `ICL`） |
+| `opd2404-pogo-sleep-keepalive.patch` | 修复 `PadPogoUart.inc` 息屏 3 秒看门狗断电循环：`coverLcdAsleep` 期间保活 `lastFrame`、`sleepDetachHigh >= 3` 物理拆离防抖、亮屏重发 `pogoWakeCover` |
+| `opd2404-bt-hci-0x200c-shim.patch` | `PadBluetoothHciShim.inc` 跟踪 `leScanState`/`leScanDup`（`0x0c03 HCI_Reset` 复位），拦截重复 `0x200C LE_Set_Scan_Enable` 并本地回包 `0x00`，消除 WCN7850 `STATUS 1205` 重启 |
+| `opd2404-coverd-ble-xpc-stability.patch` | `unixnu-coverd` 零 XPC 快路径、30s 配对缓存、禁重复 `connectPeripheral:`、去冗余扫描，以及无线→有线 3 次防抖与 60s 巡检间隔 |
+
+### 纯 C / ObjC 配套工具源码 (`tools/`)
+
+- `tools/pad_reboot.c`：macOS 端无感进 Fastboot / Recovery CLI（配合 PMK8550 SDAM2）。
+- `tools/pad_flash.c`：Linux 主机端安全直刷工具（校验 `aa11af9d`、sparse 魔数与 `current-slot: b`，仅刷写 `unixnu-boot` 并执行开机健康检查）。
+- `tools/opd2404_lid_powerd.c`：纯 C 盒盖休眠守护进程 v2（保持 `hw.opd2404_dpu_deep_sleep=0` 规避 MDSS GDSC 崩塌，关背光并降频省电）。
+- `tools/opd2404_control.m`：原生菜单栏控制应用 `OPD2404Control.app` v2.1（旁路充电开关/智能限充、性能档位、Fastboot 重启）。
+- `tools/gemini_sni_bridge.c`：轻量纯 C SNI 代理桥接工具。
+
+### 当前真机验证基线
+
+- **镜像**：`unixnu-boot-aks3-tkip-slotswitch-v2-slab2g-turbo-svooc-v2-fastboot-bypass-pogo-btfix-2026-12-24.simg`（`895.4 MiB`, SHA-256 `ca3e732ad48eb690a738fa9298874030f4d717127c6e2a5bf08c3f0749bf1c29`）
+- **内核**：`kernel.macho`（SHA-256 `16225b4207ff72f5f010c21370214cf27e47dae76f417eca0e46eee32b472615`, 16 KiB `mapping_complete=True`）
+- **`unixnu-coverd`**：CDHash `7aade5ae23337543e2b2605f38898cf758664f5c`（SHA-256 `84a78b92b65c94628eb337093fb9aecc8fa61182d122db534f9aed7912d287ac`）
+- **Qualcomm A/B 注意事项**：macOS 不调用 Android `bootctl mark-boot-successful`，每次从 Slot B 启动会使 `slot-retry-count:b` 递减；归零回落 Slot A 后只需在独立 Fastboot 会话执行 `fastboot --set-active=b && fastboot reboot` 即可重置为 `7`。

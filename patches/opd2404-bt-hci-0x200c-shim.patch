@@ -1,0 +1,57 @@
+diff --git a/package/PadBluetoothHciShim.inc b/package/PadBluetoothHciShim.inc
+index bdd98d1..decd0a2 100644
+--- a/package/PadBluetoothHciShim.inc
++++ b/package/PadBluetoothHciShim.inc
+@@ -39,6 +39,8 @@ struct PadBtVscShim {
+     uint32_t stdErrors;
+     uint32_t lastStdError;
+     bool hasRandomAddress;
++    int8_t leScanState;
++    uint8_t leScanDup;
+     uint32_t leSanitizeLogs;
+     uint32_t leSanitizedCount;
+     uint8_t lastScanEnable;
+@@ -61,6 +63,8 @@ struct PadBtVscShim {
+         rxLen = 0;
+         rxFramer = {};
+         hasRandomAddress = false;
++        leScanState = -1;
++        leScanDup = 0xff;
+         leSanitizedCount = 0;
+         lastScanEnable = 0xff;
+         txRingPos = 0;
+@@ -87,6 +91,8 @@ struct PadBtVscShim {
+     void sanitizeStandardCmd(uint16_t opcode, uint8_t *params, uint8_t plen) {
+         if (opcode == 0x0c03u) {
+             hasRandomAddress = false;
++            leScanState = 0;
++            leScanDup = 0;
+         } else if (opcode == 0x2005u && plen == 6u) {
+             hasRandomAddress = true;
+         } else if (opcode == 0x200bu && plen == 7u) {
+@@ -421,6 +427,25 @@ struct PadBtVscShim {
+                     return 0;
+                 }
+                 sanitizeStandardCmd(opcode, txBuf + 4, txBuf[3]);
++                if (opcode == 0x200cu && txBuf[3] == 2u) {
++                    const uint8_t wantEn = txBuf[4];
++                    const uint8_t wantDup = txBuf[5];
++                    if (leScanState == int8_t(wantEn) && (wantEn == 0u || leScanDup == wantDup)) {
++                        // WCN7850 rejects redundant LE_Set_Scan_Enable with 0x0C
++                        // (Command Disallowed), which triggers bluetoothd STATUS 1205
++                        // full stack restart. Synthesize idempotent Command Complete.
++                        const uint8_t ev[7] = {0x04, 0x0e, 0x04, 0x01, 0x0c, 0x20, 0x00};
++                        if (enqueueRx(ev, sizeof(ev))) {
++                            ++leSanitizedCount;
++                            txHave = 0;
++                            txNeed = 0;
++                            return 2;
++                        }
++                        return 0;
++                    }
++                    leScanState = int8_t(wantEn);
++                    leScanDup = wantDup;
++                }
+                 recordTx(opcode, txBuf + 4, txBuf[3]);
+             }
+             txReady = true;

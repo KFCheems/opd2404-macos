@@ -1,0 +1,182 @@
+diff --git a/package/PadCpuFreq.cpp b/package/PadCpuFreq.cpp
+index 9be46bc..0244f4b 100644
+--- a/package/PadCpuFreq.cpp
++++ b/package/PadCpuFreq.cpp
+@@ -31,6 +31,7 @@ extern uint32_t opd2404_direct_latches __attribute__((weak_import));
+ extern volatile int32_t opd2404_thermal_now[8] __attribute__((weak_import));
+ extern void opd2404_thermal_sample(void) __attribute__((weak_import));
+ extern unsigned armcpu_pad_sgi_probe(char *out, unsigned size) __attribute__((weak_import));
++extern int opd2404_perf_mode __attribute__((weak_import));
+ }
+ 
+ namespace {
+@@ -118,6 +119,8 @@ uint32_t gCapKHz = 0;
+ uint32_t gFloorKHz = 0;
+ unsigned gFrameMs = 300;
+ unsigned gFramePct = 60;
++volatile uint64_t gInputBoostUntil = 0;
++volatile uint32_t gInputBoostHits = 0;
+ IOLock *gLock = nullptr;
+ unsigned gStarted = 0;
+ volatile uint32_t gStage = 0;
+@@ -559,6 +562,10 @@ void governorThread(void *, wait_result_t) {
+                ewmaBusy[2] >= 450u || ewmaBusy[3] >= 450u)))) {
+             uiBoostEnd = t + uiBoostHoldAbs;
+         }
++        const int perfMode = (&opd2404_perf_mode)
++            ? __atomic_load_n(&opd2404_perf_mode, __ATOMIC_RELAXED) : 1;
++        const bool inputBoost = (perfMode > 0) && !activeGaming &&
++            (t < __atomic_load_n(&gInputBoostUntil, __ATOMIC_ACQUIRE));
+         const bool uiDeadlineBoost = framing && !activeGaming && (t < uiBoostEnd);
+         for (unsigned d = 0; d < kDomains; ++d) {
+             if (busy[d] >= 880) {
+@@ -637,7 +644,8 @@ void governorThread(void *, wait_result_t) {
+                 // them drop to minKHz (~672 MHz, matching stock Android) so CPU die heat does
+                 // not soak the adjacent GPU. Busy clusters (>=50%) and CPU-bound scenes
+                 // (cpuStarvingGpu) and 120 Hz desktop animations (!activeGaming) keep full floors.
+-                const uint32_t baseFloorPct = (activeGaming && !cpuStarvingGpu) ? 0u : gFramePct;
++                const uint32_t dynFramePct = (perfMode == 0) ? 20u : ((perfMode == 2) ? 50u : gFramePct);
++                const uint32_t baseFloorPct = (activeGaming && !cpuStarvingGpu) ? 0u : dynFramePct;
+                 uint32_t floorKHz = static_cast<uint32_t>(
+                     (static_cast<uint64_t>(l.khz[l.count - 1]) * baseFloorPct) / 100u);
+                 if (activeGaming && cpuStarvingGpu && maxPBusy >= 350) {
+@@ -683,6 +691,19 @@ void governorThread(void *, wait_result_t) {
+                     ++want;
+                 }
+             }
++            if (inputBoost && d > 0) {
++                const uint32_t ibPct = (perfMode == 2) ? 68u : 58u;
++                const uint32_t ibKHz = static_cast<uint32_t>(
++                    (static_cast<uint64_t>(l.khz[l.count - 1]) * ibPct) / 100u);
++                while (want + 1 < l.count && l.khz[want] < ibKHz) ++want;
++            }
++            if (perfMode == 0 && !activeGaming && d > 0 && l.count > 1) {
++                const uint32_t ecoKHz = static_cast<uint32_t>(
++                    (static_cast<uint64_t>(l.khz[l.count - 1]) * 72u) / 100u);
++                unsigned ecoMax = 0;
++                while (ecoMax + 1 < l.count && l.khz[ecoMax + 1] <= ecoKHz) ++ecoMax;
++                if (want > ecoMax) want = ecoMax;
++            }
+             if (activeGaming && l.count > 1) {
+                 // Keep multi-core A720 clusters (d1/d3) in the efficiency band during 60 FPS
+                 // capped titles, cap to the SM8650 low-voltage knee when the GPU is saturated
+@@ -746,18 +767,18 @@ void governorThread(void *, wait_result_t) {
+                         else { capPct = (d == 0) ? 72u : 74u; }
+                     }
+                 } else {
++                    const int32_t tAdj = (perfMode == 0) ? (effTempMc + 6000)
++                                       : ((perfMode == 2) ? (effTempMc - 3000) : effTempMc);
+                     if (d == 2) {
+-                        if (effTempMc >= 99000) capPct = 35u;
+-                        else if (effTempMc >= 95000) capPct = 55u;
+-                        else if (effTempMc >= 92000) capPct = 66u;
+-                        else if (effTempMc >= 89000) capPct = 75u;
+-                        else if (effTempMc >= 86000) capPct = 82u;
+-                    } else if (effTempMc >= 89000) {
+-                        if (effTempMc >= 102000) capPct = 25u;
+-                        else if (effTempMc >= 99000) capPct = 50u;
+-                        else if (effTempMc >= 95000) capPct = 70u;
+-                        else if (effTempMc >= 92000) capPct = 82u;
+-                        else capPct = 92u;
++                        if (tAdj >= 95000) capPct = 45u;
++                        else if (tAdj >= 91000) capPct = 60u;
++                        else if (tAdj >= 87000) capPct = 72u;
++                        else if (tAdj >= 83000) capPct = 82u;
++                    } else if (tAdj >= 86000) {
++                        if (tAdj >= 98000) capPct = 42u;
++                        else if (tAdj >= 94000) capPct = 64u;
++                        else if (tAdj >= 90000) capPct = 76u;
++                        else capPct = 88u;
+                     }
+                 }
+                 if (capPct < 100u) {
+@@ -786,7 +807,7 @@ void governorThread(void *, wait_result_t) {
+             khzNs[d] += static_cast<uint64_t>(l.khz[cur[d]]) / 1000 * ns;
+             busyNs[d] += busy[d] * ns / 10;
+         }
+-        fastPoll = framing || maxPBusy >= 500;
++        fastPoll = framing || inputBoost || maxPBusy >= 500;
+         // Sustained 1T/8T pure-CPU load (7-Zip -mmt1 / Geekbench / llama CPU), active 120 Hz
+         // single-thread UI compositing, and heavy CPU-bound 3D gaming (maxPBusy >= 82%)
+         // get full L3/DDR scaling from maxPBusy; idle and light 3D gaming use blendedPBusy.
+@@ -887,6 +908,7 @@ void governorThread(void *, wait_result_t) {
+                 if (uiDeadlineBoost && maxPBusy >= 400u && maxCpuTempMc < 86000 && wantDdr < 5u) {
+                     wantDdr = 5u;  // mid-band LPDDR5X during heavy 120 Hz UI bursts without pegging max power
+                 }
++                if (perfMode == 0 && !activeGaming && wantDdr > 4u) wantDdr = 4u;
+                 if (maxCpuTempMc >= 99000 && wantDdr > 4u) wantDdr = 4u;
+                 else if (maxCpuTempMc >= 95000 && wantDdr > 6u) wantDdr = 6u;
+ 
+@@ -919,6 +941,16 @@ void governorThread(void *, wait_result_t) {
+ }
+ }  // namespace
+ 
++extern "C" void opd2404_cpufreq_input_boost(void) {
++    const int mode = (&opd2404_perf_mode)
++        ? __atomic_load_n(&opd2404_perf_mode, __ATOMIC_RELAXED) : 1;
++    if (mode <= 0) return;
++    uint64_t boostAbs = 0;
++    nanoseconds_to_absolutetime((mode >= 2) ? 250000000ull : 180000000ull, &boostAbs);
++    __atomic_store_n(&gInputBoostUntil, mach_absolute_time() + boostAbs, __ATOMIC_RELEASE);
++    __atomic_fetch_add(&gInputBoostHits, 1u, __ATOMIC_RELAXED);
++}
++
+ extern "C" void opd2404_cpufreq_start(void) {
+     unsigned expected = 0;
+     if (!__atomic_compare_exchange_n(&gStarted, &expected, 1u, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) return;
+@@ -963,8 +995,9 @@ extern "C" unsigned opd2404_cpufreq_report(char *out, size_t room) {
+     if (!gLock || !room) return 0;
+     IOLockLock(gLock);
+     size_t used = 0;
+-    int n = snprintf(out, room, "OPD2404 cpufreq: mode=%u stage=%u frame_win=%u\n",
+-                     gMode, gStage, gFrameWindows);
++    const int pm = (&opd2404_perf_mode) ? __atomic_load_n(&opd2404_perf_mode, __ATOMIC_RELAXED) : 1;
++    int n = snprintf(out, room, "OPD2404 cpufreq: mode=%u stage=%u perf=%d in_boost=%u frame_win=%u\n",
++                     gMode, gStage, pm, __atomic_load_n(&gInputBoostHits, __ATOMIC_RELAXED), gFrameWindows);
+     if (n > 0 && static_cast<size_t>(n) < room) used += static_cast<size_t>(n);
+     for (unsigned d = 0; d < kDomains && used + 1 < room; ++d) {
+         const Window &w = gDomain[d];
+diff --git a/package/PadPogoHid.inc b/package/PadPogoHid.inc
+index 6e781cb..cea9cb7 100644
+--- a/package/PadPogoHid.inc
++++ b/package/PadPogoHid.inc
+@@ -450,8 +450,11 @@ extern "C" void opd2404_pogo_sync_status(IOService *service, const uint8_t *data
+     static_cast<PadPogoKeyboard *>(service)->observeSync(data, length);
+ }
+ 
++extern "C" void opd2404_cpufreq_input_boost(void) __attribute__((weak_import));
++
+ static bool pogoSubmit(IOService *service, const uint8_t *bytes, size_t size)
+ {
++    if (opd2404_cpufreq_input_boost) opd2404_cpufreq_input_boost();
+     auto *report = IOBufferMemoryDescriptor::withBytes(bytes, size, kIODirectionNone);
+     if (!report) return false;
+     IOReturn status = static_cast<PadPogoKeyboard *>(service)->handleReport(report, kIOHIDReportTypeInput, 0);
+@@ -462,6 +465,7 @@ static bool pogoSubmit(IOService *service, const uint8_t *bytes, size_t size)
+ extern "C" bool opd2404_pogo_touch_report(IOService *service, const uint8_t *report, size_t size)
+ {
+     if (!service) return false;
++    if (opd2404_cpufreq_input_boost) opd2404_cpufreq_input_boost();
+     auto *tp = static_cast<PadPogoKeyboard *>(service)->trackpadDevice();
+     return tp ? tp->submitReport(report, size) : false;
+ }
+diff --git a/package/PadTouchHid.cpp b/package/PadTouchHid.cpp
+index d7e227a..82b95fc 100644
+--- a/package/PadTouchHid.cpp
++++ b/package/PadTouchHid.cpp
+@@ -20,6 +20,7 @@ extern "C" void opd2404_pen_reset();
+ extern "C" void opd2404_pen_stats(unsigned *, unsigned *);
+ extern "C" IOReturn opd2404_pointer_send(bool, unsigned, unsigned);
+ extern "C" IOReturn opd2404_touch_wake_send(bool);
++extern "C" void opd2404_cpufreq_input_boost(void) __attribute__((weak_import));
+ extern "C" bool opd2404_gop_asleep();
+ extern "C" kern_return_t OSKextLoadKextWithIdentifier(const char *);
+ extern "C" {
+@@ -143,6 +144,7 @@ extern "C" void opd2404_hid_start(bool pogo)
+ 
+ static bool sendPointer(bool down, unsigned x, unsigned y)
+ {
++    if (opd2404_cpufreq_input_boost) opd2404_cpufreq_input_boost();
+     const bool sent = opd2404_pointer_send(down, x, y) == kIOReturnSuccess;
+     if (sent) { pointerX = x; pointerY = y; }
+     __atomic_fetch_add(sent ? &pointerAccepted : &pointerErrors, 1u, __ATOMIC_RELAXED);

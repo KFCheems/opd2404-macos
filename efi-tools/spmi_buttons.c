@@ -68,8 +68,8 @@ typedef struct {
     void *AllocatePages;
     void *FreePages;
     void *GetMemoryMap;
-    void *AllocatePool;
-    void *FreePool;
+    EFI_STATUS (*AllocatePool)(uint32_t PoolType, UINTN Size, void **Buffer);
+    EFI_STATUS (*FreePool)(void *Buffer);
     EFI_STATUS (*CreateEvent)(uint32_t Type, EFI_TPL NotifyTpl, EFI_EVENT_NOTIFY NotifyFunction,
                               void *NotifyContext, EFI_EVENT *Event);
     EFI_STATUS (*SetTimer)(EFI_EVENT Event, EFI_TIMER_DELAY Type, uint64_t TriggerTime);
@@ -81,14 +81,15 @@ typedef struct {
                                            EFI_INTERFACE_TYPE InterfaceType, void *Interface);
     void *ReinstallProtocolInterface;
     void *UninstallProtocolInterface;
-    void *HandleProtocol;
+    EFI_STATUS (*HandleProtocol)(EFI_HANDLE Handle, EFI_GUID *Protocol, void **Interface);
     void *Reserved;
     void *RegisterProtocolNotify;
     void *LocateHandle;
     void *LocateDevicePath;
     void *InstallConfigurationTable;
-    void *LoadImage;
-    void *StartImage;
+    EFI_STATUS (*LoadImage)(BOOLEAN BootPolicy, EFI_HANDLE ParentImageHandle, void *DevicePath,
+                            void *SourceBuffer, UINTN SourceSize, EFI_HANDLE *ImageHandle);
+    EFI_STATUS (*StartImage)(EFI_HANDLE ImageHandle, UINTN *ExitDataSize, CHAR16 **ExitData);
     void *Exit;
     void *UnloadImage;
     void *ExitBootServices;
@@ -285,9 +286,81 @@ static void exit_bs_cb(EFI_EVENT Event, void *Context) {
     }
 }
 
+
+typedef struct {
+    uint32_t Revision;
+    uint32_t _pad;
+    EFI_HANDLE ParentHandle;
+    EFI_SYSTEM_TABLE *SystemTable;
+    EFI_HANDLE DeviceHandle;
+} EFI_LOADED_IMAGE_PROTOCOL;
+
+typedef struct _EFI_FILE_PROTOCOL EFI_FILE_PROTOCOL;
+struct _EFI_FILE_PROTOCOL {
+    uint64_t Revision;
+    EFI_STATUS (*Open)(EFI_FILE_PROTOCOL *This, EFI_FILE_PROTOCOL **NewHandle,
+                       CHAR16 *FileName, uint64_t OpenMode, uint64_t Attributes);
+    EFI_STATUS (*Close)(EFI_FILE_PROTOCOL *This);
+    EFI_STATUS (*Delete)(EFI_FILE_PROTOCOL *This);
+    EFI_STATUS (*Read)(EFI_FILE_PROTOCOL *This, UINTN *BufferSize, void *Buffer);
+};
+
+typedef struct _EFI_SIMPLE_FILE_SYSTEM_PROTOCOL EFI_SIMPLE_FILE_SYSTEM_PROTOCOL;
+struct _EFI_SIMPLE_FILE_SYSTEM_PROTOCOL {
+    uint64_t Revision;
+    EFI_STATUS (*OpenVolume)(EFI_SIMPLE_FILE_SYSTEM_PROTOCOL *This, EFI_FILE_PROTOCOL **Root);
+};
+
+static EFI_GUID gLoadedImageGuid = {
+    0x5b1b31a1U, 0x9562U, 0x11d2U, {0x8e, 0x3f, 0x00, 0xa0, 0xc9, 0x69, 0x72, 0x3b}
+};
+static EFI_GUID gSimpleFsGuid = {
+    0x964e5b22U, 0x6459U, 0x11d2U, {0x8e, 0x39, 0x00, 0xa0, 0xc9, 0x69, 0x72, 0x3b}
+};
+
+static void check_oneshot_android(EFI_HANDLE ImageHandle, EFI_BOOT_SERVICES *bs) {
+    EFI_LOADED_IMAGE_PROTOCOL *li = NULL;
+    if (EFI_ERROR(bs->HandleProtocol(ImageHandle, &gLoadedImageGuid, (void **)&li)) || !li || !li->DeviceHandle) {
+        return;
+    }
+    EFI_SIMPLE_FILE_SYSTEM_PROTOCOL *sfs = NULL;
+    if (EFI_ERROR(bs->HandleProtocol(li->DeviceHandle, &gSimpleFsGuid, (void **)&sfs)) || !sfs) {
+        return;
+    }
+    EFI_FILE_PROTOCOL *root = NULL;
+    if (EFI_ERROR(sfs->OpenVolume(sfs, &root)) || !root) {
+        return;
+    }
+    EFI_FILE_PROTOCOL *flag = NULL;
+    /* Open read|write (3) so Delete() succeeds; returns EFI_NOT_FOUND on normal boots */
+    if (EFI_ERROR(root->Open(root, &flag, (CHAR16 *)L"\\EFI\\UniXNU\\oneshot_android", 3ULL, 0ULL)) || !flag) {
+        root->Close(root);
+        return;
+    }
+    /* Delete flag immediately so it is strictly one-shot */
+    flag->Delete(flag);
+
+    EFI_FILE_PROTOCOL *sw = NULL;
+    if (!EFI_ERROR(root->Open(root, &sw, (CHAR16 *)L"\\EFI\\UniXNU\\Tools\\SlotSwitch.efi", 1ULL, 0ULL)) && sw) {
+        void *buf = NULL;
+        UINTN sz = 65536ULL;
+        if (!EFI_ERROR(bs->AllocatePool(2U /* EfiLoaderData */, sz, &buf)) && buf) {
+            if (!EFI_ERROR(sw->Read(sw, &sz, buf)) && sz > 0) {
+                EFI_HANDLE child = NULL;
+                if (!EFI_ERROR(bs->LoadImage(0, ImageHandle, NULL, buf, sz, &child)) && child) {
+                    bs->StartImage(child, NULL, NULL);
+                }
+            }
+            bs->FreePool(buf);
+        }
+        sw->Close(sw);
+    }
+    root->Close(root);
+}
+
 EFI_STATUS efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable) {
-    (void)ImageHandle;
     g_bs = SystemTable->BootServices;
+    check_oneshot_android(ImageHandle, g_bs);
     g_orig_conin = SystemTable->ConIn;
 
     volatile uint32_t *core = (volatile uint32_t *)SPMI_CORE_BASE;
